@@ -78,6 +78,13 @@ PERMISSIVE = {
     "MPL-2.0",
     "PSF-2.0",
     "Zlib",
+    # PostgreSQL 许可。2026-11-29 补：`postgres/postgres` 的 GitHub API SPDX 返回
+    # `NOASSERTION`（仓库里的许可证是自写的 COPYRIGHT 文本，不是标准 SPDX 文件），
+    # 但正文是 MIT 风格的宽松许可（保留版权声明即可，无传染、无商用限制）。
+    # 不补这一项时，任何「复用 PG 自带工具」的设计文档都会被判违规——而这类
+    # 复用是最常见也最安全的一种，误报会逼人把许可栏改写成假的 `MIT`，
+    # 那比漏报更糟：检查从此失去意义。
+    "PostgreSQL",
 }
 COPYLEFT = {"AGPL-3.0", "GPL-3.0", "GPL-2.0", "LGPL-3.0", "LGPL-2.1"}
 # 源码可得但有限制（商用需授权/限时转开源）。自用可接受，但必须写明限制。

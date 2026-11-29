@@ -106,6 +106,22 @@ def test_unknown_license_is_rejected() -> None:
     assert any("白名单" in str(v) for v in audit_text(text, "x.md"))
 
 
+def test_postgresql_license_passes_as_permissive() -> None:
+    """2026-11-29 补白名单用例（E-24 备份设计踩出来的）。
+
+    `postgres/postgres` 的 SPDX 是 `NOASSERTION`（仓库里是自写的 COPYRIGHT
+    文本），但许可是 MIT 风格的宽松许可。白名单缺它时，任何「复用 PG 自带
+    工具」的文档都被判违规——而这类复用最常见也最安全。误报会逼人把许可栏
+    改写成假的 `MIT`，那比漏报更糟：检查从此失去意义。
+    """
+    text = _doc(
+        "| 备份数据来源 | postgres/postgres | 22989 | PostgreSQL | 复用 | "
+        "随 PG 安装（proot 容器内可执行） | 检索过 pgBackRest 与 WAL-G，"
+        "物理备份要 WAL 归档槽 |"
+    )
+    assert audit_text(text, "x.md") == []
+
+
 def test_copyleft_requires_note_on_self_use() -> None:
     # 个人自用下 AGPL 不拦截，但必须写一句为什么不触发义务
     text = _doc(

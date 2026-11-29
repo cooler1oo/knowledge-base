@@ -67,9 +67,17 @@ repos:
       # 改成只查**暂存区里的 md**：`git diff --cached --name-only -z` 取路径，
       # 用 `-z` 是因为中文文件名会被转义成八进制导致匹配不上。
       # 用 shell 而非直接 entry，是因为 entry 拿不到「只针对暂存 md」的清单。
+      #
+      # 2026-11-29 修正二：**必须带 `--force-exclude`**。
+      # `pyproject.toml:113` 有 `extend-exclude = ["docs/**", "deliverables/**"]`，
+      # 即 docs 下的 md **本来就不在格式检查范围内**。而 ruff 收到显式文件参数时
+      # 默认忽略 exclude——于是上一版把 `技术方案.md` 里存了很久的代码块对齐问题
+      # 报成「本次提交引入」，实际那条问题在 HEAD 版本里就存在。
+      # `--force-exclude` 让显式参数也遵守 exclude，与 CI 的 `ruff format --check .`
+      # 口径一致（CI 也是因为 exclude 才一直没报这些文件）。
       - id: ruff-format-docs
-        name: 文档里的 Python 代码块格式（只查暂存的 md）
-        entry: bash -c 'mapfile -d "" -t files < <(git diff --cached --name-only -z --diff-filter=ACM | grep -zE "\.md$") && [ ${#files[@]} -eq 0 ] || ruff format --check "${files[@]}"'
+        name: 文档里的 Python 代码块格式（只查暂存的 md，遵守 exclude）
+        entry: bash -c 'mapfile -d "" -t files < <(git diff --cached --name-only -z --diff-filter=ACM | grep -zE "\.md$") && [ ${#files[@]} -eq 0 ] || ruff format --check --force-exclude "${files[@]}"'
         language: system
         files: \.md$
         pass_filenames: false
