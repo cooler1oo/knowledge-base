@@ -67,6 +67,12 @@ packages = [
     "kb",
     "kb.ai",
     "kb.asr",
+    # E-24 数据备份（pg_dump + restic）。不登记时 `pip install -e .` 装出来的包
+    # 缺这个目录，测试靠 pythonpath 照跑得通，只有部署到平板后
+    # `python -m kb.worker` 在 import 阶段就失败 —— 而那时 worker 起不来，
+    # 表现是「整个内容入库停了」，与备份本身无关。与 kb.search / kb.vision
+    # 记的是同一个教训。
+    "kb.backup",
     "kb.media",
     # kb.search 与 kb.vision 记的是同一个教训：不登记时 `pip install -e .`
     # 装出来的包缺这个目录，测试靠 pythonpath 照跑得通，只有部署到平板后
