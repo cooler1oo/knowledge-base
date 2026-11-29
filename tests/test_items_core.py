@@ -307,6 +307,9 @@ def test_超长文本被拒():
 def test_列表返回条目与下一页游标():
     script = _Script()
     now = datetime.now(timezone.utc)
+    # 行尾两个 False / None 是 M2-10 加的 `fetch_failed` / `fetch_error`
+    # （`_LIST_SQL` 第 12、13 列）。假连接必须跟着 SQL 的列数走，否则
+    # `ItemSummary` 读第 13 列时 IndexError——那不是产品 bug，是夹具没跟上。
     script.list_rows = [
         [
             9,
@@ -321,8 +324,10 @@ def test_列表返回条目与下一页游标():
             1,
             0,
             0,
+            False,
+            None,
         ],
-        [8, "text", None, "标题乙", "", now, "unread", None, 0, 0, 0, 0],
+        [8, "text", None, "标题乙", "", now, "unread", None, 0, 0, 0, 0, False, None],
     ]
     r = _call(script, "/api/items?limit=2")
     assert r["status"] == 200
@@ -337,7 +342,22 @@ def test_列表不满一页时没有下一页():
     script = _Script()
     now = datetime.now(timezone.utc)
     script.list_rows = [
-        [9, "link", "https://a.com/x", "标题", "a.com", now, "unread", None, 1, 0, 0, 0]
+        [
+            9,
+            "link",
+            "https://a.com/x",
+            "标题",
+            "a.com",
+            now,
+            "unread",
+            None,
+            1,
+            0,
+            0,
+            0,
+            False,
+            None,
+        ]
     ]
     body = _json(_call(script, "/api/items?limit=2"))
     assert body["nextBefore"] is None
@@ -411,6 +431,8 @@ def test_首页有提交框与状态徽标():
             1,
             0,
             0,
+            False,
+            None,
         ]
     ]
     r = _call(script, "/")
@@ -450,6 +472,8 @@ def test_首页对用户输入做转义():
             0,
             0,
             0,
+            False,
+            None,
         ]
     ]
     html = _call(script, "/")["text"]

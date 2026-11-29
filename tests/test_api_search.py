@@ -101,7 +101,7 @@ class FakeConn:
                     continue
                 title, read_status, status = row
                 total, pending, running, failed = self._COUNTS.get(status, (0, 0, 0, 0))
-                # 列顺序必须与 `items._LIST_SQL` 一致（12 列）。
+                # 列顺序必须与 `items._LIST_SQL` 一致（14 列）。
                 # `_summary_from_row` 的参数顺序是 (pending, running, failed, total)。
                 out.append(
                     [
@@ -117,6 +117,11 @@ class FakeConn:
                         pending,  # 9 jobs pending
                         running,  # 10 jobs running
                         failed,  # 11 jobs failed
+                        # 12/13 是 M2-10 加的两列（`fetch_failed` / `fetch_error`）。
+                        # 补 False/None 是最小改动：这些用例验的是「补状态只查一次」，
+                        # 与抓取失败原因无关，被测性质不变。
+                        False,  # 12 fetch_failed
+                        None,  # 13 fetch_error
                     ]
                 )
             return out
@@ -460,6 +465,8 @@ def test_fallback模式的rankingScore是field_hits除以5() -> None:
                     ]
                 ]
             if "sub.id = any(" in low:
+                # 14 列，与 `items._LIST_SQL` 一致（12/13 是 M2-10 的
+                # `fetch_failed` / `fetch_error`，这条命中没有抓取失败）。
                 return [
                     [
                         7,
@@ -474,6 +481,8 @@ def test_fallback模式的rankingScore是field_hits除以5() -> None:
                         0,
                         0,
                         0,
+                        False,
+                        None,
                     ]
                 ]
             return []
