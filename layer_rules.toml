@@ -55,6 +55,21 @@ modules = ["kb.store"]
 # 然后 `select pg_database_size()`。那条写法会让备份层与库表结构耦合，
 # 于是「迁移改了表结构」和「备份挂了」两件事搅在一起。实际做法是起 `psql`
 # 子进程问，`kb/backup/runner.py::_database_size`。
+# 告警层（E-23）：出的是「哪一项坏了、要不要通知、通知过没有」，
+# 不认识任何表结构。写 `alerts` 表只经 `kb/store/alerts.py`。
+#
+# **必须显式登记**：不登记时本层只剩「写库 SQL」与「直连驱动」两条规则生效，
+# 「import kb.store」这条会**静默漏检**。而告警层恰好是最容易图省事直接查库的
+# 地方——`db_down` 的判据最直觉的写法就是 `from kb.store.db import connect`
+# 然后 `select 1`，那条写法会让「改表结构」与「改告警阈值」搅在一起，
+# 而抑制状态「必须存本地 JSON 而不是 PG」这条结构选择也会跟着失效
+# （PG 挂了正是要告警的头号场景）。实际做法是 `checks.Probes` 注入：
+# 六个探针全部是 `Callable`，由 `kb/api/app.py` 装配。
+[[import_deny]]
+path_prefix = "kb/alerts/"
+layer = "告警层"
+modules = ["kb.store"]
+
 [[import_deny]]
 path_prefix = "kb/backup/"
 layer = "备份层"

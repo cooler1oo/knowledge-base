@@ -136,7 +136,7 @@ def test_created_tables_are_within_whitelist():
             assert name in TABLES, f"{path.name} 建了白名单外的表：{name}"
 
 
-def test_all_twelve_tables_are_created_somewhere():
+def test_all_thirteen_tables_are_created_somewhere():
     pattern = re.compile(r"create\s+table\s+if\s+not\s+exists\s+([a-z_]+)", re.I)
     created: set[str] = set()
     for path in _sql_files():
