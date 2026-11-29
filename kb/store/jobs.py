@@ -19,7 +19,9 @@ SQL 已经算过一次 `attempts + 1`，两处各算一次必有分歧的那天�
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 
 import pg8000.native
 
@@ -272,6 +274,182 @@ def mark_failed_delayed(
         e=error,
     )
     return str(rows[0][0]) if rows else "pending"
+
+
+# ── 手动重试（M2-10 T03）──────────────────────────────────────────────
+
+
+class RetryStatus(str, Enum):
+    """手动重试的四个结局。**都是正常业务结果，不抛异常。**
+
+    与 `items.DeleteStatus` 同一理由：用户连点两次是常态，不是错误。
+    抛异常会逼 API 层写 try/except，而那种代码很快演变成 `except: pass`。
+    """
+
+    RETRIED = "retried"
+    #: `pending` 或 `running` —— 意图已达成（见 `retry_fetch` 的 docstring）。
+    ALREADY_QUEUED = "already_queued"
+    #: `done` / 没有 fetch 任务 / fetch 任务是 pending（不会 failed 到这儿）。
+    NOT_FAILED = "not_failed"
+    #: 没有这条，或在回收站里。
+    NOT_FOUND = "not_found"
+
+
+@dataclass(frozen=True)
+class RetryResult:
+    """一次手动重试的结果。`job_id` 只在 `RETRIED` 时非空。"""
+
+    status: RetryStatus
+    item_id: int
+    job_id: int | None = None
+
+
+#: 只重跑失败的那一步，且只对 `fetch` 生效。
+#:
+#: 四个谓词各自挡什么：
+#:
+#: | 谓词 | 删掉的后果 |
+#: |---|---|
+#: | `step = 'fetch'` | 本轮只做抓取失败；`summarize` / `tag` / `index` 的失败归 AI-16 |
+#: | `state = 'failed'` | **不能省**：省掉会把正在 `running` 的任务打回 `pending`，而这条路绕过了 `recover_stale` 的 15 分钟保护 |
+#: | `exists (… deleted_at is null)` | **不能省**：省掉等于让重试**复活用户已经删掉的内容**（真机抓到过，见下） |
+#: | `item_id = :i` | 单条操作 |
+#:
+#: ## `deleted_at` 守卫为什么**必须写在 update 自己的谓词里**
+#:
+#: 这条 SQL 曾经没有它，只在 0 行命中后的探针里查 `deleted_at is null`。
+#: 结果是：条目在回收站里时，主 `update` 先命中并返回 `RETRIED`，**探针根本
+#: 不会被执行**——「两处都校验，但顺序让其中一个永久失效」。
+#:
+#: 真机（平板 kb_test）实测：
+#:
+#: ```
+#: tests/test_jobs_retry_pg.py::test_软删的条目回NOT_FOUND  FAILED
+#: E  AssertionError: assert <RetryStatus.RETRIED> is <RetryStatus.NOT_FOUND>
+#: ```
+#:
+#: 本机这条是 `pg` 用例、全 skip，所以本机全绿没发现它。这正是
+#: `tests/test_jobs_retry_fake.py` 里那条「SQL 里必须含 `deleted_at`」用例存在的
+#: 理由：它是唯一能在**本机**挡住「以后有人为了简化 SQL 把这句删掉」的东西。
+#:
+#: **不许**改成「先查探针再 update」：那会把一条语句拆成两条，两者之间多一个
+#: worker 可以插入的窗口，而这里要的恰好是「这两个条件同时成立」。
+#:
+#: `attempts = 0` 与 `run_after = now()` 一起做（设计 §6）：不归零的话，重试后的
+#: 第一次失败就让 `attempts + 1 >= 3` 立刻成立、当场再判 `failed`——用户点了按钮
+#: 一秒后回到「失败」，他会认为按钮是坏的。归零之后每次手动重试恰好买到 3 次
+#: 自动重试的额度。
+#:
+#: `error = null`：新的一轮没有错误可说。留着旧串会让「已经自动试过 N 次」旁边
+#: 挂着一句上一轮的原因，而失败原因句是从 `fetch_error` 重算的，两处会不一致。
+_RETRY_FETCH_SQL = """
+update jobs set
+  state = 'pending',
+  attempts = 0,
+  run_after = now(),
+  error = null,
+  updated_at = now()
+where item_id = :i and step = 'fetch' and state = 'failed'
+  and exists (select 1 from items where id = :i and deleted_at is null)
+returning id
+"""
+
+
+def retry_fetch(conn: pg8000.native.Connection, item_id: int) -> RetryResult:
+    """把一条失败的 `fetch` 任务放回队列。**可重复调用**。
+
+    ## 一条语句完成「判 + 写」
+
+    `update … where … returning id` 在 READ COMMITTED 下已经保证：并发两次调用
+    只有一次拿到行（行锁 + 谓词重新求值）。**不需要 `for update`、不需要事务**。
+
+    **不需要 `for update`**：`claim_one` 用它是因为它必须「先选一行、再改一行」
+    两步；本函数是**一条** `update … returning`，PG 对同一行的并发 `update`
+    用行锁串行化，第二个事务在锁释放后**重新求值 `where`**（READ COMMITTED 的
+    EPQ 语义），发现 `state` 已经是 `pending` 就跳过该行。加上去只是一层无用的锁。
+
+    **不需要事务**：`kb/store/` 没有事务是既有约束（`Pool.connection()` 只是
+    借还连接，没有 `begin`/`commit` 包装）。显式事务要新增能力，而且带来一个比它
+    解决的问题更大的风险：**忘记 commit 的连接被放回池里，下一个请求会带进一个
+    脏事务**。本轮不打破这条约束。
+
+    在这个约束下**能保证**：至多一条语句把 failed 的 fetch 任务改回 pending；
+    不会产生第二个待办 fetch 任务；不会动正在运行的任务（谓词 `state='failed'`）。
+    **不能保证**：探针读到的状态与 `update` 那一刻一致（探针是三条独立语句）。
+
+    ## 0 行命中之后要查两次才能说出原因
+
+    与 `soft_delete` 同一手法：0 行无法区分「没有这条」「已经排上了」「本来就没
+    失败」，而 API 层要分别回 404 / 200 / 409。判定顺序：
+
+    1. 有没有这条**活**条目 → 没有则 `NOT_FOUND`
+    2. 最新一条 fetch 任务的 state：
+       - `pending` / `running` → `ALREADY_QUEUED`
+       - 其它（`done` / 没有 fetch 任务）→ `NOT_FAILED`
+
+    ⚠️ **这里的 `deleted_at` 查询是「说出原因用的」，不是「守卫」**。
+    真正的守卫在主 SQL 的 `exists(…)` 里（见 `_RETRY_FETCH_SQL` 的注释）。
+    两处的差别是致命的：主 `update` 一旦命中就 return，探针根本轮不到执行——
+    曾经因为主 SQL 漏了那个守卫，软删的条目被重试**复活**了（真机抓到，
+    `test_软删的条目回NOT_FOUND` 红）。所以这段代码**不能**当作
+    「守卫已经做过了」的依据。
+
+    ## 为什么 `running` 也算 ALREADY_QUEUED
+
+    用户点按钮的意图是「让它再跑一次」。任务正在跑时这个意图已经达成，回 409
+    「这条没有抓取失败」是假话（它确实失败过，只是刚好又被领走了）。两者共用
+    同一响应键 `alreadyQueued`，前端只有 reload 一条路径（PRD §4.3）。
+
+    **80ms 内能从 failed 变成 running 吗？** 能。worker 的 `IDLE_SECONDS = 2.0`，
+    一轮空转后立刻领任务；用户点完第一次到点第二次之间如果跨过了一次 tick，
+    就会看到 running。这正是要兜住的情形。
+
+    ## 探针不精确的后果（不是 bug）
+
+    `update` 返回 0 行之后、探针执行之前，worker 可能刚好把那条跑完了（`done`）
+    → 探针给 409「这条没有抓取失败」，而用户上一秒看到的还是「失败」。这是可
+    接受的：实情是「它刚被抓成功了」，用户刷新就能看到内容。加事务只是把窗口
+    从毫秒缩到微秒，**不消除它**。
+    """
+    updated = conn.run(_RETRY_FETCH_SQL, i=item_id)
+    if updated:
+        return RetryResult(
+            status=RetryStatus.RETRIED,
+            item_id=item_id,
+            job_id=int(updated[0][0]),
+        )
+
+    # ── 0 行：三次查询才能说出原因 ──────────────────────────────
+    #
+    # 第 1 步：有没有这条**活**条目。
+    #
+    # ⚠️ 这一句**不是守卫**，只是「说出原因」。守卫在主 SQL 的 `exists(…)` 里
+    # — 主 `update` 命中就 return，这一句根本轮不到执行。把守卫只写在这里
+    # 会让软删的条目被重试复活（真机抓到过，`_RETRY_FETCH_SQL` 的注释记着）。
+    alive = conn.run(
+        "select id from items where id = :i and deleted_at is null", i=item_id
+    )
+    if not alive:
+        return RetryResult(status=RetryStatus.NOT_FOUND, item_id=item_id)
+
+    # 第 2 步：最新一条 fetch 任务的 state。
+    #
+    # 取**最新一条**而不是「有没有 failed 的」：一条内容可能历史上失败过、后来
+    # 成功了，此时 `state='failed'` 的行可能还在（`jobs` 的行不会被删），
+    # 而用户点重试时真实处境是「它已经成功过」，该回 409 而不是悄悄重跑。
+    latest = conn.run(
+        "select state from jobs where item_id = :i and step = 'fetch' "
+        "order by id desc limit 1",
+        i=item_id,
+    )
+    if not latest:
+        # 没有 fetch 任务：纯文字条目（入库时入队的是 summarize）或已手删。
+        return RetryResult(status=RetryStatus.NOT_FAILED, item_id=item_id)
+
+    state = str(latest[0][0])
+    if state in ("pending", "running"):
+        return RetryResult(status=RetryStatus.ALREADY_QUEUED, item_id=item_id)
+    return RetryResult(status=RetryStatus.NOT_FAILED, item_id=item_id)
 
 
 # ── 上游阻塞判定（R6 检索：index 步的「难题二」）──────────────────────

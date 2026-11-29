@@ -75,6 +75,19 @@ path_prefix = "kb/backup/"
 layer = "备份层"
 modules = ["kb.store"]
 
+# 失败分类层（M2-10）：出的是一个可枚举的代号，不认识表、不认识抓取层、
+# 不认识 worker。
+#
+# **必须显式登记**：不登记时 `kb/failure.py` 只剩「写库 SQL」与「直连驱动」两条
+# 规则生效，「import kb.store」这条会**静默漏检**。而这个文件恰好是最容易被图
+# 省事的地方——想给「已试过 3 次」拼数字，最直觉的写法就是
+# `from kb.store.jobs import MAX_ATTEMPTS`，那条写法会让「纯函数、零依赖」当场
+# 失效，且不会有任何报错（`kb/failure.py` 的 docstring 记着这条）。
+[[import_deny]]
+path_prefix = "kb/failure"
+layer = "失败分类层"
+modules = ["kb.store", "kb.extract", "kb.worker", "kb.api", "kb.media", "kb.ai"]
+
 # 谁都不许绕过 store 直连数据库驱动。api 层今天只 import kb.store.db.Pool，
 # 一旦有人图省事直接 import pg8000，store 这层边界就形同虚设。
 [[driver_deny]]

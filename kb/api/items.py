@@ -334,3 +334,95 @@ def edit(pool: Pool) -> Handler:
         return await _edit(request, pool)
 
     return handler
+
+
+# ── M2-10 T04：手动重试抓取 ──────────────────────────────────
+
+
+async def _retry(request: Request, pool: Pool) -> Response:
+    """`POST /api/items/{item_id}/retry` 的本体。
+
+    ## 响应形状照 `POST /api/items/{id}/restore`（M4-03 定下的那一套）
+
+    ```
+    200 {"id": 12, "retried": true,  "step": "fetch"}
+    200 {"id": 12, "retried": false, "alreadyQueued": true}
+    409 {"error": "这条没有抓取失败，不用重试"}
+    404 {"error": "没有这条"}
+    ```
+
+    沿用那一套的收益是硬的：前端不必为 retry 写第二套错误处理（都是
+    「200 → reload / 409 → 读 `error` / 404 → 当作已不在」）。
+
+    ## 为什么 `ALREADY_QUEUED` 也是 200 而不是 409
+
+    用户连点两次是常态，第二次的意图（「让它再跑一次」）在第一次就达成了。
+    回 409 会让前端走错误分支、把「已经排上了」显示成红字，而事实是**成功**。
+    设计 §5.1 给了逐条论证，`jobs.retry_fetch` 的 docstring 里有指针。
+
+    ## `alreadyQueued` 只在重复点击时出现
+
+    与 `POST /api/items` 的 `duplicate: true`、`DELETE` 的 `alreadyDeleted: true`
+    同一手法：正常路径不带这个键，前端判 `undefined`。带 `false` 会让
+    「这个字段什么时候有值」变成两套判断。
+
+    ## `retried: false` 与 `alreadyQueued: true` 同时出现
+
+    这一对看起来冗余，但它让前端可以**只看 `retried`** 决定要不要 reload
+    （两种 200 都 reload，所以实际只看状态码）。保留 `retried` 是因为
+    restore 的响应里也有 `restored`，两个端点的形状保持同构。
+
+    ## 不做 404 前置查询
+
+    `retry_fetch` 自己会区分「没有这条」与「没失败」，在 store 层一次连接里
+    做完。在 api 层再 `get_item` 一次就是两次往返，而且两次之间那条可能被删
+    ——那时错误消息会与真实状态不一致。
+    """
+    try:
+        item_id = int(str(request.path_params.get("item_id")))
+    except (TypeError, ValueError):
+        return _error("id 必须是整数")
+
+    with pool.connection() as conn:
+        result = jobs_store.retry_fetch(conn, item_id)
+
+    if result.status is jobs_store.RetryStatus.NOT_FOUND:
+        return _error("没有这条", 404)
+
+    if result.status is jobs_store.RetryStatus.NOT_FAILED:
+        # 409 不是 500：用户点了一个对这条内容不适用的动作，是输入侧的冲突。
+        # 文案必须说清「为什么不能重试」——只说「冲突」他不知道该怎么办。
+        return _error("这条没有抓取失败，不用重试", 409)
+
+    body: dict[str, object] = {
+        "id": result.item_id,
+        "retried": result.status is jobs_store.RetryStatus.RETRIED,
+    }
+    if result.status is jobs_store.RetryStatus.RETRIED:
+        body["step"] = "fetch"
+    else:
+        body["alreadyQueued"] = True
+    return JSONResponse(body)
+
+
+def retry(pool: Pool) -> Handler:
+    """`POST /api/items/{item_id}/retry`。
+
+    只重跑失败的那一步，且只对 `fetch` 生效（PRD §5.1）——`run_fetch` 成功后会
+    自动入队 `summarize`，所以重跑 fetch 之后整条链会自己接上。
+
+    **不加进 `PUBLIC_PATHS`**：这是写入口，与其余全部写端点同一口径。不在白名单
+    里即自动走 `SessionMiddleware`，未登录 401——不需要写任何新代码。
+
+    ## 本轮不新增 CSRF 防护
+
+    与既有 5 个写端点（`POST /api/items`、`PATCH`、`DELETE`、`POST …/restore`、
+    `DELETE …/purge`）同一暴露面。单独给 retry 加一份 token 会让两个端点两套
+    口径，而收益是零（攻击者能用 `POST /api/items` 的话不会来点 retry）。
+    整体 CSRF 加固归一个独立工程项。
+    """
+
+    async def handler(request: Request) -> Response:
+        return await _retry(request, pool)
+
+    return handler

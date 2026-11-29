@@ -433,6 +433,19 @@ def create_app(pool: Pool, config: AppConfig | None = None) -> Starlette:
             trash_api.purge_one(pool),
             methods=["DELETE"],
         ),
+        # ── 手动重试抓取（M2-10 T04）────────────────────────
+        #
+        # **不加进 `PUBLIC_PATHS`**：这是写入口，与其余全部写端点同一口径。
+        # 不在白名单里即自动走 `SessionMiddleware`，未登录 401。
+        #
+        # `{item_id:int}` 的正则是 `[0-9]+`，`/api/items/12/retry` 不会被
+        # `/api/items/{item_id:int}` 吃掉——与 `restore` / `purge` 同一条机制
+        # （M4-03 记着这个坑）。
+        Route(
+            "/api/items/{item_id:int}/retry",
+            items_api.retry(pool),
+            methods=["POST"],
+        ),
         # 检索（E-18 / E-20 / M6-01…M6-03、M6-05）。
         # **刻意不加入 PUBLIC_PATHS**：搜索会返回库里的标题、摘要与标签，
         # 未登录请求不该看到这些内容——不在白名单里即自动走会话中间件，401。

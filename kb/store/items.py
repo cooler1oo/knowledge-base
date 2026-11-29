@@ -59,6 +59,21 @@ class ItemSummary:
     status: str
     read_status: str
     summary: str | None = None
+    #: 是否存在 `step='fetch' and state='failed'` 的任务。**判据用它，不用
+    #: `fetch_error`**：两种真实情形（没有任何失败的 fetch 任务 / 有但它 `error`
+    #: 为 null）在 SQL 里都得到 NULL，聚合函数把它们抹平了，只有布尔列能分开。
+    #:
+    #: 少了这一列，因 `summarize` / `tag` / `index` 失败而显示「失败」的条目会
+    #: 多出一句「这条没抓成功」——而 PRD §6 的边界表明确要求这类条目
+    #: 「长得跟今天完全一样」。
+    fetch_failed: bool = False
+    #: 最新一条失败 fetch 任务的 `error` 原文。**只允许在 Python 里喂给
+    #: `failure.classify()`**，不进 HTML、不进 JSON：串里带 URL、带英文类名、
+    #: 带状态码、可能是多行（PRD §3 的五条理由）。
+    #:
+    #: 默认值不是可选的装饰：`tests/test_pages_upload.py::_summary` 用关键字参数
+    #: 构造 `ItemSummary`，两个新字段有默认值让它一行都不用改。
+    fetch_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -261,13 +276,18 @@ def create_item(
 _LIST_SQL = """
 select i.id, i.kind, i.url, i.title, i.source_domain, i.saved_at, i.status, i.summary,
        coalesce(j.total, 0), coalesce(j.pending, 0),
-       coalesce(j.running, 0), coalesce(j.failed, 0)
+       coalesce(j.running, 0), coalesce(j.failed, 0),
+       coalesce(j.fetch_failed, false), j.fetch_error
 from items i
 left join lateral (
   select count(*) as total,
          count(*) filter (where state = 'pending') as pending,
          count(*) filter (where state = 'running') as running,
-         count(*) filter (where state = 'failed') as failed
+         count(*) filter (where state = 'failed') as failed,
+         count(*) filter (where step = 'fetch' and state = 'failed') > 0
+           as fetch_failed,
+         (array_agg(error order by id desc)
+            filter (where step = 'fetch' and state = 'failed'))[1] as fetch_error
   from jobs where item_id = i.id
 ) j on true
 where i.deleted_at is null
@@ -307,6 +327,14 @@ def _summary_from_row(row: list[object]) -> ItemSummary:
         status=derive_status(
             _as_int(row[9]), _as_int(row[10]), _as_int(row[11]), _as_int(row[8])
         ),
+        # 第 12 列是 `count(*) … > 0` 的布尔，PG 给的是 `bool`；`bool(None)` 是
+        # `False`，而这一列在 SQL 里已经 `coalesce(…, false)` 过，不会为 None。
+        # 仍然走 `bool()` 而不直接赋值：假连接（用例）可能给 0/1 或 None。
+        fetch_failed=bool(row[12]),
+        # 第 13 列。**空串要保持空串**，不能收成 `None`：`classify("")` 与
+        # `classify(None)` 都落 `other`，但「库里存的是空串」与「库没记原因」
+        # 在排障时是两件事，而这一层不该替排障的人抹平它。
+        fetch_error=None if row[13] is None else str(row[13]),
     )
 
 
