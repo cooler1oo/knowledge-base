@@ -1,0 +1,75 @@
+sequenceDiagram
+    autonumber
+    participant W as worker<br/>loop.run_once
+    participant S as steps.run_fetch
+    participant R as router.extract
+    participant AF as article.ArticleFetcher
+    participant HG as HttpxHtmlGetter
+    participant HL as headless.render
+    participant CH as chromium<br/>子进程
+    participant F as kb/failure
+    participant P as api/pages
+
+    Note over W,AF: ── 阶段一：静态路径照旧先跑（本轮一行不改）──
+    Note over W,HL: worker 启动时另有一件事（不在本时序里）：<br/>headless.reap_orphans() 清掉 pid 已不存在的遗留 profile 目录，<br/>并把个数打进启动日志（§3.7 ③）。<br/>那一行是「渲染全部失效」唯一的可观测点
+    W->>S: run_fetch(conn, item_id, job_id, extractor=…)
+    S->>R: extractor(url) → asyncio.run
+    R->>R: choose_route(url) → ROUTE_ARTICLE
+    R->>AF: fetch(url)
+    AF->>HG: html_getter(url)
+    HG-->>AF: HtmlResponse(status=200, content=…)
+    AF->>AF: extract_main_text(content) → text
+    Note over AF: 到这里已经确定三件事：<br/>status 2xx、content 非空、未超 8 MiB
+
+    alt length >= MIN_ARTICLE_CHARS（200）
+        AF-->>R: ExtractOutcome(ok=True, kind=article)
+    else length < MIN_ARTICLE_CHARS —— **唯一兜底触发点**
+        Note over AF: 判据是**局部变量** length < 200，<br/>不是 `正文过短` 这五个字。<br/>静态路径没走到这一步的失败（404/超时/超体积）<br/>在这一行之前就 return 了 —— 天然排除
+        AF->>AF: _render_enabled()：读 KB_HEADLESS_ENABLED<br/>（默认 on；"0"/"false"/"off" 关）
+
+        alt 开关关 / Chromium 不在 / 本进程已放弃
+            AF->>AF: _render_fallback() 直接返回 None（不 fork）
+            AF-->>R: _failed("正文过短（…），可能是验证页或空壳页（已保留链接）")
+            Note over AF: **既有文案一个字不改**。<br/>用户看到的行为与今天完全一致
+        else 可以渲染
+            AF->>HL: render(url, user_agent=USER_AGENT（桌面 UA）, max_bytes=MAX_HTML_BYTES)
+            Note over AF,HL: **不传移动 UA**：技术方案 §4.9 那条「必须移动 UA」<br/>是抖音 `_ROUTER_DATA` 专属约束（原文在 §4「抖音抓取设计」下）。<br/>实测：知乎桌面 UA 正文 129,672 字 vs 移动 UA 79,221 字（桌面多 64%）
+            HL->>HL: _probe()：shutil.which("chromium") 结果缓存<br/>（首次 None 时 log.warning 一次，之后不再探）
+            HL->>CH: Popen(argv, stdout=tempfile, stderr=DEVNULL,<br/>start_new_session=True)
+            Note over CH: argv 见设计 §3.2：<br/>--headless=new --no-sandbox --disable-gpu<br/>--disable-dev-shm-usage --virtual-time-budget=10000<br/>--user-data-dir=/tmp/kb-headless-profile-<pid>（**每进程一个**，§3.3）<br/>--user-agent=…（桌面 UA，见 §9）
+            HL->>HL: proc.wait(timeout=20)（阻塞，不是轮询）
+            alt 20 秒内退出且 rc == 0 且文件非空且未超 8 MiB
+                CH-->>HL: DOM 写入临时文件（5.7–9.7 秒）
+                HL-->>AF: RenderResult(ok=True, html=…, elapsed_ms=…)
+                AF->>AF: extract_main_text(html) → 第二遍正文抽取
+                alt 渲染后正文 >= 200
+                    AF-->>R: ExtractOutcome(ok=True, kind=article)
+                    Note over AF: log.info 记静态字数 → 渲染字数、耗时、DOM 字节
+                else 渲染后正文仍 < 200
+                    AF-->>R: _failed("正文过短（37 字符 < 200），<br/>无头浏览器渲染后仍只有 41 字符（已保留链接）") → no_text
+                end
+            else 超时 / rc != 0 / 文件为空 / 超 8 MiB
+                HL->>HL: _kill_tree(proc)（POSIX：killpg 杀整组，防 9 个僵尸；<br/>非 POSIX：proc.kill()，见 §3.6.2）
+                HL-->>AF: RenderResult(ok=False, code=timeout|exit|empty|toolarge, detail=…)
+                AF-->>R: _failed("页面渲染失败（渲染超时（20 秒）），<br/>静态路径只拿到 37 字符（已保留链接）") → other
+                Note over AF: **三种情况各自一句不同的 detail**，<br/>但都必须在 KNOWN 里登记（§5.5 表）。<br/>detail 里**不许**出现 Timeout / 抓取超时 / 响应为空 ——<br/>会被 _NET_WORDS 抢走判成 net
+            end
+        end
+    end
+
+    Note over R,W: ── 阶段二：结果照旧落库（本轮一行不改）──
+    R-->>S: ExtractOutcome
+    S->>S: _outcome_to_kwargs → apply_extract / mark_failed
+
+    Note over F,P: ── 阶段三：用户看到什么（本轮只有一条新分支）──
+    P->>F: classify(fetch_error or "")
+    F-->>P: no_text / other
+    alt code == no_text
+        P->>P: 「这条里没有能读的文字（视频没字幕，或页面是空壳）」+「这条不用再试了」+[删掉]
+    else code == other（渲染失败）
+        P->>P: 「这条没抓成功」+「已经自动试过 3 次」+[重试]
+        Note over P: 渲染失败归 other 是**有意的**：<br/>它可重试（浏览器可能只是这一刻崩了），<br/>而 other 在 RETRYABLE 里
+    end
+
+    Note over HL,CH: ── 阶段四：不做的事（写清边界，防下一轮误改）──
+    Note over HL: ① 不做常驻 CDP（实测手写 WebSocket 客户端连续 3 次超时）<br/>② 不加 playwright / pyppeteer（零新依赖）<br/>③ 不截图、不做整页快照（那是 M2-08）<br/>④ 不解析 `window.__ROUTER_DATA`（平台专用，技术方案 §4.9 的退路）

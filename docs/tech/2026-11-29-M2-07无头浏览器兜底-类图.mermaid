@@ -1,0 +1,127 @@
+classDiagram
+    direction LR
+
+    %% ── 渲染子进程层：新模块，只认识「URL 进、DOM 出」 ──────────────
+    class headless {
+        <<module·kb/extract/headless.py·新文件>>
+        +RENDER_OK str = ""
+        +RENDER_UNAVAILABLE str = "unavailable"
+        +RENDER_DISABLED str = "disabled"
+        +RENDER_TIMEOUT str = "timeout"
+        +RENDER_EXIT str = "exit"
+        +RENDER_EMPTY str = "empty"
+        +RENDER_TOOLARGE str = "toolarge"
+        +RENDER_TOTAL_SEC float = 20.0
+        +VIRTUAL_TIME_BUDGET_MS int = 10000
+        +MAX_DOM_BYTES int = 8388608
+        +PROFILE_DIR str = "/tmp/kb-headless-profile-<pid>"
+        +PROFILE_DIR_PREFIX str = "/tmp/kb-headless-profile-"
+        +_SIGKILL int = getattr(signal,"SIGKILL",signal.SIGTERM)
+        +_POSIX_GROUPS bool = hasattr(os,"killpg") and hasattr(os,"getpgid")
+        +binary() str | None
+        +describe() str
+        +enabled() bool
+        +disabled() bool
+        +acquire(blocking) bool
+        +release() None
+        +reset_probe() None
+        +reset_breaker() None
+        +render(url, user_agent, max_bytes, timeout, virtual_time_budget_ms) RenderResult
+        +failure_detail(code, rc) str
+        +_kill_tree(proc) None
+        +reap_orphans() int
+        -_ARGV_TAIL tuple
+        -_probe() str | None
+        -_BINARY_CACHE str | None
+        -_pid_alive(pid) bool
+    }
+
+    class RenderResult {
+        <<frozen dataclass·kb/extract/headless.py>>
+        +bool ok
+        +bytes html
+        +str code
+        +str detail
+        +int elapsed_ms
+        +int size
+        code 六种失败码都不是用户可见文案；
+        detail 只进日志，**不进 error=**
+    }
+
+    %% ── 抓取层：兜底接线点，唯一知道「正文该多长」的地方 ────────────
+    class ArticleFetcher {
+        <<dataclass·kb/extract/article.py·既有>>
+        +HtmlGetter html_getter
+        +fetch(url) ExtractOutcome
+        -_render_fallback(url, static_len) ExtractOutcome
+        -_RENDER_FAIL_DETAIL dict
+        +MIN_ARTICLE_CHARS int = 200
+        +MAX_HTML_BYTES int = 8388608
+        +USER_AGENT str
+        USER_AGENT 是**唯一 UA 来源**：
+        headless.render 的 user_agent 是必填参数，
+        不存在 HEADLESS_USER_AGENT（§9.6）
+    }
+
+    class HtmlResponse {
+        <<frozen dataclass·kb/extract/article.py·既有>>
+        +int status
+        +str final_url
+        +bytes content
+        +str error
+    }
+
+    class router {
+        <<module·kb/extract/router.py·本轮零改动>>
+        +choose_route(url) str
+        +extract(url, hub, article_fetcher) ExtractOutcome
+    }
+
+    class ExtractOutcome {
+        <<frozen dataclass·kb/extract/router.py·既有>>
+        +bool ok
+        +str route
+        +str kind
+        +ExtractResult data
+        +str error
+    }
+
+    %% ── 分类器与界面：本轮只有「登记表」被改动 ──────────────────────
+    class failure {
+        <<module·kb/failure.py·本轮零改动>>
+        +CODES tuple
+        +RETRYABLE frozenset
+        +classify(raw) str
+        九个代号不变；三条新文案
+        全部落在既有代号里
+    }
+
+    class failure_sources {
+        <<test·tests/test_failure_sources.py·登记表要改>>
+        +KNOWN dict
+        +OTHER_JUSTIFIED dict
+    }
+
+    class pages {
+        <<module·kb/api/pages.py·本轮零改动>>
+        +FETCH_FAILURES dict
+        +_failure_block(item) str
+    }
+
+    %% ── 关系 ──────────────────────────────────────────────────────
+    ArticleFetcher ..> headless : render(url, user_agent, max_bytes)
+    headless ..> RenderResult : 构造
+    ArticleFetcher ..> ExtractOutcome : _failed(...) 造三条新文案
+    ArticleFetcher ..> HtmlResponse : 读 status / content
+    router ..> ArticleFetcher : fetch()（本轮调用方式不变）
+    router ..> ExtractOutcome : 原样上抛
+    failure_sources ..> ArticleFetcher : AST 扫 `_failed(...)` 的第 1 个位置参数
+    failure_sources ..> failure : 每个填充值都要归到登记的代号
+    pages ..> failure : classify(raw) → code → 九句里的某一句
+
+    note for headless "**只做一次 fork，不做常驻 CDP。**<br/>`subprocess.Popen` + `start_new_session=True`，<br/>超时用 `_kill_tree()` 杀整棵树（Chromium 会开 9 个进程）。<br/>stdout 落临时文件，先 stat 再 read —— 内存峰值与 DOM 大小无关。"
+    note for headless "**`--user-data-dir` 每进程一个（带 pid）**，不是固定一个：<br/>固定目录时一次孤儿残留就能挡住之后全部渲染（SingletonLock），<br/>而熔断会在 3 次后把功能整个停掉。每进程一个 → 重启换 pid 即换目录，天然自愈。<br/>旧目录由 `reap_orphans()` 在**启动时**清（§3.7）。"
+    note for headless "**本模块唯一的平台判断是 `_POSIX_GROUPS`。**<br/>Windows 上 `os.killpg` / `os.getpgid` / `signal.SIGKILL` 三个都没有，<br/>只判一个会让另一个在调用点 AttributeError。<br/>`_pid_alive()` 在非 POSIX 上**不碰 `os.kill`**——Windows 上它会把进程真的杀掉。"
+    note for RenderResult "`code` 是**机器判据**，`detail` 是**日志用语**。<br/>两者都不许当 `error=` 的完整值：<br/>Chromium 的 stderr 里有 `Timeout` / `Failed`，<br/>直接拼进 error= 会被 `_NET_WORDS` 抢走判成 net。"
+    note for ArticleFetcher "兜底接在 `fetch()` 的 `length < MIN_ARTICLE_CHARS` 分支（article.py:439）。<br/>这个位置**同时**满足：status 2xx、正文非空、未超体积上限。<br/>四个条件都是局部变量，不靠字符串匹配。<br/>**UA 复用本类的 `USER_AGENT`（桌面 UA），headless 不定义第二份。**"
+    note for router "本轮不改 router 一个字符：兜底在 `ArticleFetcher.fetch()` 内部闭合，<br/>对外仍是「一次 fetch 返回一条 ExtractOutcome」。<br/>`default_extractor()` 的注入参数也不用加。"
