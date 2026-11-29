@@ -22,7 +22,7 @@ KB_PG_HOST=127.0.0.1 KB_PG_USER=u0_a201 python -m pytest tests/test_store_upload
 4. `attachments_mime_allowed` / `attachments_role_allowed` 两个 CHECK 会不会
    把 `image/*` + `role='image'` 的组合拒掉。
 5. `attachments_key_uniq` 真的会拦「同一个 key 插两次」（判据 4）。
-6. 软删后的条目在 `find_image_by_sha256` 里真的查不到（判据 5）。
+6. 软删后的条目在 `find_by_sha256` 里真的查不到（判据 5）。
 7. 迁移 0006 的 `attachments_sha256` 索引真的建出来了、且可重复执行（判据 6）。
 
 判据 1 若红：说明对 RI 触发器时序的判断不成立，按 M1-03 设计 §3.5.1 的**退化
@@ -88,13 +88,23 @@ def _insert(
     key: str | None = None,
     mime: str = "image/png",
     size: int = 12345,
-    width: int = 640,
-    height: int = 480,
+    width: int | None = 640,
+    height: int | None = 480,
     sha: str = "0" * 64,
     title: str = "截图",
     step: str = "index",
+    kind: str = "image",
+    role: str = "image",
+    primary_media: int | None = -1,
 ) -> None:
-    uploads_store.insert_uploaded_image(
+    """写一条上传记录。默认是图片族的参数组合（M1-03 的形态）。
+
+    `primary_media=-1` 是「按图片族的规矩填 `attachment_id`」的哨兵：
+    默认值不能写成 `attachment_id`（它在同一签名里），也不该写成 `None`
+    ——那会让「图片族」的默认组合变成非法形态，而图片族的 `primary_media`
+    必须等于附件 id。
+    """
+    uploads_store.insert_uploaded_attachment(
         conn,
         item_id=item_id,
         attachment_id=attachment_id,
@@ -105,6 +115,9 @@ def _insert(
         height=height,
         sha256=sha,
         title=title,
+        kind=kind,
+        role=role,
+        primary_media=attachment_id if primary_media == -1 else primary_media,
         step=step,
     )
 
@@ -282,7 +295,7 @@ def test_标题为空也能写进去(conn):
 def test_同一个key插第二次被唯一索引拒绝(conn):
     """`attachments_key_uniq` 是 `storage_key` 上的全局唯一索引。
 
-    这条证明 `insert_uploaded_image` 没有偷偷写 `on conflict do nothing`
+    这条证明 `insert_uploaded_attachment` 没有偷偷写 `on conflict do nothing`
     ——写了的话「第二个条目静默失去图」这类故障排查起来极慢。
     """
     import pg8000.exceptions
@@ -315,15 +328,21 @@ def test_不同key可以共存(conn):
 # ── 判据 5：sha256 查重 ────────────────────────────────────
 
 
-def test_find_image_by_sha256命中活条目(conn):
+def test_find_by_sha256命中活条目(conn):
     item_id, attachment_id = uploads_store.reserve_ids(conn)
     _insert(conn, item_id=item_id, attachment_id=attachment_id, sha="b" * 64)
 
-    assert attachments_store.find_image_by_sha256(conn, "b" * 64) == item_id
+    assert (
+        attachments_store.find_by_sha256(conn, "b" * 64, role="image", kind="image")
+        == item_id
+    )
 
 
-def test_find_image_by_sha256查不到返回None(conn):
-    assert attachments_store.find_image_by_sha256(conn, "f" * 64) is None
+def test_find_by_sha256查不到返回None(conn):
+    assert (
+        attachments_store.find_by_sha256(conn, "f" * 64, role="image", kind="image")
+        is None
+    )
 
 
 def test_软删之后查不到(conn):
@@ -338,11 +357,17 @@ def test_软删之后查不到(conn):
     """
     item_id, attachment_id = uploads_store.reserve_ids(conn)
     _insert(conn, item_id=item_id, attachment_id=attachment_id, sha="c" * 64)
-    assert attachments_store.find_image_by_sha256(conn, "c" * 64) == item_id
+    assert (
+        attachments_store.find_by_sha256(conn, "c" * 64, role="image", kind="image")
+        == item_id
+    )
 
     items_store.soft_delete(conn, item_id)
 
-    assert attachments_store.find_image_by_sha256(conn, "c" * 64) is None
+    assert (
+        attachments_store.find_by_sha256(conn, "c" * 64, role="image", kind="image")
+        is None
+    )
     # 附件行必须还在：回收站恢复要能恢复出完整内容，包括图
     assert conn.run("select 1 from attachments where item_id = :i", i=item_id), (
         "软删把附件行也删了，回收站恢复不回来"
@@ -367,9 +392,10 @@ def test_视频封面的同字节内容不会被当成本图(conn):
         s="d" * 64,
     )
 
-    assert attachments_store.find_image_by_sha256(conn, "d" * 64) is None, (
-        "查重命中了视频封面"
-    )
+    assert (
+        attachments_store.find_by_sha256(conn, "d" * 64, role="image", kind="image")
+        is None
+    ), "查重命中了视频封面"
 
 
 def test_非image角色的附件即使kind是image也查不到(conn):
@@ -381,7 +407,10 @@ def test_非image角色的附件即使kind是image也查不到(conn):
     # 把 role 改成 snapshot，模拟「同一份字节被别的流程用掉」
     conn.run("update attachments set role = 'snapshot' where id = :i", i=attachment_id)
 
-    assert attachments_store.find_image_by_sha256(conn, "e" * 64) is None
+    assert (
+        attachments_store.find_by_sha256(conn, "e" * 64, role="image", kind="image")
+        is None
+    )
 
 
 def test_同一份内容出现在多条条目上时返回最新的(conn):
@@ -398,7 +427,10 @@ def test_同一份内容出现在多条条目上时返回最新的(conn):
         conn, item_id=second_item, attachment_id=second_att, key=_key("4"), sha="2" * 64
     )
 
-    assert attachments_store.find_image_by_sha256(conn, "2" * 64) == second_item
+    assert (
+        attachments_store.find_by_sha256(conn, "2" * 64, role="image", kind="image")
+        == second_item
+    )
 
 
 # ── 判据 6：迁移可重复执行 + 索引真的建出来 ─────────────────
@@ -433,7 +465,7 @@ def test_迁移可重复执行(conn):
 def test_写库语句的返回值必须与预留的item_id一致(conn):
     """**防「回 201 但库里没有这条」**。
 
-    `insert_uploaded_image` 会自检返回的 `item_id`。这条用例验的是正常路径
+    `insert_uploaded_attachment` 会自检返回的 `item_id`。这条用例验的是正常路径
     的自检不会误报（真库的返回形状是 `[[item_id, att_id]]`）。
     """
     item_id, attachment_id = uploads_store.reserve_ids(conn)
@@ -442,3 +474,200 @@ def test_写库语句的返回值必须与预留的item_id一致(conn):
 
     rows = conn.run("select id from items where id = :i", i=item_id)
     assert len(rows) == 1
+
+
+# ── M1-04 文件族：单语句写三表在**另一组参数**下同样成立 ──────
+
+FILE_MIME = "application/pdf"
+
+
+def _insert_file(
+    conn,
+    *,
+    item_id: int,
+    attachment_id: int,
+    key: str | None = None,
+    mime: str = FILE_MIME,
+    size: int = 4096,
+    sha: str = "9" * 64,
+    title: str = "季度报告.pdf",
+    step: str = "index",
+) -> None:
+    """文件族的参数组合：`kind='file'` / `role='doc'` / `primary_media=None` /
+    `width=height=None`。"""
+    _insert(
+        conn,
+        item_id=item_id,
+        attachment_id=attachment_id,
+        key=key or _key("7", "pdf"),
+        mime=mime,
+        size=size,
+        width=None,
+        height=None,
+        sha=sha,
+        title=title,
+        step=step,
+        kind="file",
+        role="doc",
+        primary_media=None,
+    )
+
+
+def test_文件族的单语句写三表且外键不报错(conn):
+    """**T03 判据 1：M1-03 §3.5 那个命门在文件参数组合下的复验。**
+
+    图片族的组合已经在上面验过（`primary_media` 写成还没插进去的 `att_id`）。
+    这条换成 `primary_media=None` + `width/height=None` + `role='doc'`
+    + `kind='file'`：**若这里红，说明「单语句写三表」只在图片的参数组合下
+    成立**，那时要按 M1-03 §3.5.1 的退化方案 C 改（三条语句 +
+    `props.uploadPending` 标记 + 用户重粘），**不许**改成 `soft_delete` +
+    `purge_item` 兜底（无事务的两次往返，回收站里会出现用户没删过的记录）。
+    """
+    item_id, attachment_id = uploads_store.reserve_ids(conn)
+
+    _insert_file(conn, item_id=item_id, attachment_id=attachment_id)
+
+    assert _count(conn, "items") == 1
+    assert _count(conn, "attachments") == 1
+    assert _count(conn, "jobs") == 1
+
+
+def test_文件族写入后的三行内容(conn):
+    """T03 判据 2：`items` / `attachments` / `jobs` 三行的每个字段。
+
+    三个字段容易写错，每个的后果都不是报错而是「看起来对但给出错东西」：
+
+    | 字段 | 要求 | 写错的后果 |
+    |---|---|---|
+    | `items.kind` | `'file'` | 文件条目按图片筛出来，列表里全是「图片」 |
+    | `items.primary_media` | `null` | `primary_media_id()` 查不到它（只查 cover/image），写入与读出不一致 |
+    | `attachments.width/height` | `null` | 0 会被详情页当成真实尺寸显示成 0×0 |
+    """
+    item_id, attachment_id = uploads_store.reserve_ids(conn)
+
+    _insert_file(conn, item_id=item_id, attachment_id=attachment_id, size=4096)
+
+    item = conn.run(
+        "select kind, title, primary_media, content_text from items where id = :i",
+        i=item_id,
+    )[0]
+    assert str(item[0]) == "file"
+    assert str(item[1]) == "季度报告.pdf", "文件标题必须保留扩展名"
+    assert item[2] is None, "文件条目的 primary_media 必须是 null"
+    assert item[3] is None, "文件条目没有正文（本轮不抽文本）"
+
+    att = conn.run(
+        "select role, mime, size_bytes, width, height, sort_order, duration_sec "
+        "from attachments where item_id = :i",
+        i=item_id,
+    )[0]
+    assert str(att[0]) == "doc"
+    assert str(att[1]) == FILE_MIME
+    assert int(str(att[2])) == 4096
+    assert att[3] is None and att[4] is None, "文件没有像素尺寸"
+    assert int(str(att[5])) == 0
+    assert att[6] is None
+
+    jobs = conn.run("select step, state from jobs where item_id = :i", i=item_id)
+    assert [(str(r[0]), str(r[1])) for r in jobs] == [("index", "pending")]
+
+
+def test_文件族与图片族不互相命中(conn):
+    """T03 判据 3：同一个 sha 用错族的 `(role, kind)` 查不到。
+
+    **为什么这条不能省**：字节相同不代表语义相同。不加限定，一份 PDF 与一张
+    字节相同的图会互相命中——用户传一份 PDF，界面回「已存过，id=37」，
+    点进去是一张图。而两条路径的 SQL 完全相同，所以只有真库能验
+    「bind 参数真的进了 where」。
+    """
+    item_id, attachment_id = uploads_store.reserve_ids(conn)
+    sha = "8" * 64
+    _insert_file(conn, item_id=item_id, attachment_id=attachment_id, sha=sha)
+
+    assert (
+        attachments_store.find_by_sha256(conn, sha, role="doc", kind="file") == item_id
+    )
+    assert (
+        attachments_store.find_by_sha256(conn, sha, role="image", kind="image") is None
+    ), "同一份字节在图片族里也命中了"
+
+
+def test_文件条目软删后查不到(conn):
+    """T03 判据 4：`deleted_at` 守卫在文件族同样生效。
+
+    软删在文件族上的语义与图片族完全一样：「我不想看到它」不是「别存了」。
+    守卫写在共用的那一份 SQL 里，所以这条同时证明「泛化没有把守卫弄丢」。
+    """
+    item_id, attachment_id = uploads_store.reserve_ids(conn)
+    sha = "6" * 64
+    _insert_file(conn, item_id=item_id, attachment_id=attachment_id, sha=sha)
+    assert (
+        attachments_store.find_by_sha256(conn, sha, role="doc", kind="file") == item_id
+    )
+
+    items_store.soft_delete(conn, item_id)
+
+    assert attachments_store.find_by_sha256(conn, sha, role="doc", kind="file") is None
+
+
+def test_doc角色的附件不会被replace_for_item删掉(conn):
+    """**T03 判据 5：这是「文件为什么用 `role='doc'` 而不是 `role='image'`」的
+    唯一理由。**
+
+    `replace_for_item` 是 fetch 重跑时「整体替换封面与配图」的入口，它的
+    白名单 `REPLACEABLE_ROLES` 只有 `('cover','image')`。一份用户上传的 PDF
+    若被标成 `role='image'`，**下一次 fetch 重跑就会把它删掉**——而磁盘上的
+    字节还在，用户看到的是「文件没了」。
+
+    这条必须显式验：它是 role 选择的可执行依据，而不是一句注释。
+    """
+    item_id, attachment_id = uploads_store.reserve_ids(conn)
+    _insert_file(conn, item_id=item_id, attachment_id=attachment_id)
+
+    written = attachments_store.replace_for_item(conn, item_id, [])
+
+    assert written == 0, f"replace_for_item 写了 {written} 行"
+    assert conn.run("select 1 from attachments where item_id = :i", i=item_id), (
+        "doc 角色的附件被 fetch 重跑删掉了"
+    )
+
+
+def test_文件族的key扩展名都满足KEY_RE(conn):
+    """六个文件 mime 的扩展名写进 `storage_key` 后，`/api/media` 的格式闸门
+    必须接受它。
+
+    这条在真库上验一次的原因：`storage_key` 有唯一索引，而「扩展名 6 位」
+    这类错误在本机也能发现——但只有真库能同时证明「这一行真的插得进去」
+    （CHECK 约束 `attachments_mime_allowed` 对六个 mime 全部放行）。
+    """
+    from kb.media import layout
+
+    mimes = (
+        "application/pdf",
+        "application/zip",
+        "application/msword",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    for mime in mimes:
+        ext = layout.ext_for_mime(mime)
+        assert ext is not None, f"{mime} 没有扩展名映射"
+        item_id, attachment_id = uploads_store.reserve_ids(conn)
+        key = layout.storage_key(item_id, sha256_of(mime), ext)
+        assert layout.is_valid_key(key), key
+        _insert_file(
+            conn,
+            item_id=item_id,
+            attachment_id=attachment_id,
+            key=key,
+            mime=mime,
+            sha=sha256_of(mime),
+        )
+
+
+def sha256_of(seed: str) -> str:
+    """造一个确定的 64 位十六进制 sha（真库的 sha256 列是 text，长度无约束）。"""
+    import hashlib
+
+    return hashlib.sha256(seed.encode()).hexdigest()

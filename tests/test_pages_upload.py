@@ -60,25 +60,37 @@ def test_三种入口的符号都在(html: str, token: str) -> None:
     assert token in html, f"首页没有 {token}"
 
 
-def test_文件选择框接受图片且可多选(html: str) -> None:
-    """`accept="image/*"` 让手机相册/文件选择器先筛一遍；
-    `multiple` 让一次能选几张（设计 §4.5 的第三个入口）。"""
+def test_文件选择框接受图片与文件且可多选(html: str) -> None:
+    """`accept` 是**图片 mime + 文件扩展名混写**（M1-04 起）。
+
+    为什么混写：Windows 与安卓的文件选择器对 OOXML 的 mime 识别不统一
+    （`.docx` 有时报 `application/octet-stream`、有时报空），只写 mime 会让用户
+    在选择器里**看不到自己的 docx**，误以为「这个库不支持 Word」。
+    而 `accept` 只是选择器的过滤提示，**不是判据**——服务端按字节判族。
+
+    `multiple` 保留，一次能选几个（设计 §8.4 的第三个入口）。
+    """
     picker = re.search(r"<input[^>]*type=\"file\"[^>]*>", html)
     assert picker is not None, "找不到 file input"
     tag = picker.group(0)
-    assert 'accept="image/*"' in tag
+    assert 'accept="image/png' in tag, f"accept 里没有图片 mime：{tag}"
+    assert ".pdf" in tag, f"accept 里没有文件扩展名：{tag}"
+    assert ".docx" in tag and ".zip" in tag, f"accept 里少了文件类型：{tag}"
     assert "multiple" in tag
-    assert "hidden" in tag, "原生控件太丑；用「选图片」按钮触发它"
+    assert "hidden" in tag, "原生控件太丑；用「选文件」按钮触发它"
 
 
 def test_点选入口有可见按钮(html: str) -> None:
     """`type="file"` 藏在 hidden 里，用户点的是这个按钮。
 
     `type="button"` 不能省：默认是 submit，点它会把 composer 的表单提交掉。
+    文案从「选图片」变成「选文件」——本轮开始它也能选 PDF/Office/zip，
+    写「选图片」会让用户以为点它只能挑图。
     """
     tag = re.search(r"<button[^>]*id=\"kb-pick\"[^>]*>", html)
-    assert tag is not None, "找不到「选图片」按钮"
+    assert tag is not None, "找不到「选文件」按钮"
     assert 'type="button"' in tag.group(0), f"少了 type=button：{tag.group(0)}"
+    assert "选文件" in html, "按钮文案没有跟着本轮改"
 
 
 # ── 判据 1 的核心：粘贴不许抢文字 ──────────────────────────
@@ -131,28 +143,59 @@ def test_M1_01的存文字与存链接行为仍在(html: str) -> None:
 
 
 # ── 判据 2：错误文案 ────────────────────────────────────────
+#
+# M1-04 起文案表是**两级**（族 → 状态码）。被测性质**一条都没变**：
+# 「每类失败都有中文文案」「文案里没有状态码」「文案表真的渲染进首页」
+# 「文案互不相同」「413 的数字从 config 拼」。变的是取值方式。
+
+#: 三个组。`any` 是两族共用的那句（507 / 401 / 500）。
+FAMILIES = ("image", "file", "any")
+
+#: 每一族至少要覆盖的状态码。**这张表就是「下一步动作」的清单**：
+#: 413 压缩/换文件、415 换格式、400 重传、507 清回收站、401 重新登录。
+REQUIRED_STATUS = (413, 415, 400, 507, 401)
+
+#: 全部 9 条 `(族, 状态码, 文案)`。
+ALL_MESSAGES = [
+    (family, status, message)
+    for family, table in pages.UPLOAD_ERRORS.items()
+    for status, message in table.items()
+]
 
 
-@pytest.mark.parametrize("status", REQUIRED_STATUS)
-def test_五类失败都有中文文案(status: int) -> None:
-    message = pages.UPLOAD_ERRORS[status]
-    assert message, f"{status} 没有文案"
-    assert re.search(r"[\u4e00-\u9fff]", message), f"{status} 的文案不是中文：{message}"
+def test_两级结构覆盖五类失败() -> None:
+    """`image` 3 条 + `file` 3 条 + `any` 3 条，且五个状态码都覆盖到。
+
+    413/415/400 按族各一套（两族的下一步动作不同）；507/401/500 两族共用。
+    """
+    assert set(pages.UPLOAD_ERRORS) == set(FAMILIES)
+    assert len(pages.UPLOAD_ERRORS["image"]) == 3
+    assert len(pages.UPLOAD_ERRORS["file"]) == 3
+    assert len(pages.UPLOAD_ERRORS["any"]) == 3
+    for family in ("image", "file"):
+        assert set(pages.UPLOAD_ERRORS[family]) == {413, 415, 400}, family
+    assert set(pages.UPLOAD_ERRORS["any"]) == {507, 401, 500}
 
 
-@pytest.mark.parametrize("status", REQUIRED_STATUS)
-def test_文案里不出现状态码(status: int) -> None:
+@pytest.mark.parametrize(("family", "status", "message"), ALL_MESSAGES)
+def test_每类失败都有中文文案(family: str, status: int, message: str) -> None:
+    assert message, f"{family}/{status} 没有文案"
+    assert re.search(r"[\u4e00-\u9fff]", message), (
+        f"{family}/{status} 的文案不是中文：{message}"
+    )
+
+
+@pytest.mark.parametrize(("family", "status", "message"), ALL_MESSAGES)
+def test_文案里不出现状态码(family: str, status: int, message: str) -> None:
     """「HTTP 413」对非技术用户不是一句话。**用户要看的是下一步做什么**。"""
-    message = pages.UPLOAD_ERRORS[status]
-    assert str(status) not in message, f"{status} 的文案泄露了状态码：{message}"
+    assert str(status) not in message, f"{family}/{status} 泄露了状态码：{message}"
 
 
-@pytest.mark.parametrize("status", REQUIRED_STATUS)
-def test_文案里不出现技术词(status: int) -> None:
+@pytest.mark.parametrize(("family", "status", "message"), ALL_MESSAGES)
+def test_文案里不出现技术词(family: str, status: int, message: str) -> None:
     """不带英文异常类名与 HTTP 术语（M1-03 设计 §9「文案」）。"""
-    message = pages.UPLOAD_ERRORS[status]
     for banned in ("HTTP", "Error", "Exception", "mime", "null"):
-        assert banned not in message, f"{status} 的文案里有技术词 {banned}：{message}"
+        assert banned not in message, f"{family}/{status} 有技术词 {banned}：{message}"
 
 
 def test_兜底文案也是中文() -> None:
@@ -166,17 +209,40 @@ def test_文案表真的被渲染进首页(html: str) -> None:
 
     断言的是「每一条文案的原文都出现在 HTML 里」（`json.dumps` 之后中文不转义，
     所以可以直接找原文）。
+
+    **这条同时防「元组做键导致 `json.dumps` 抛 TypeError」**：M1-04 的表从
+    「状态码 → 文案」变成「族 → 状态码 → 文案」，若有人把外层键写成
+    `(族, 状态码)` 元组，`json.dumps` 会在页面渲染里抛 TypeError ——
+    表现是「首页 500」，而 pytest 里只有这条用例会红。
     """
-    for status in REQUIRED_STATUS:
-        assert pages.UPLOAD_ERRORS[status] in html, f"{status} 的文案没进首页"
+    import json
+
+    json.dumps(pages.UPLOAD_ERRORS)  # 不抛就是合法 JSON 键
+
+    for _family, _status, message in ALL_MESSAGES:
+        assert message in html, f"文案没进首页：{message}"
 
 
-def test_五类失败的文案互不相同() -> None:
-    """每类对应一个不同的下一步动作：413 压缩、415 换格式、400 重存、
-    507 清回收站、401 重新登录。合并文案等于让用户无从下手。
+def test_九类失败的文案互不相同() -> None:
+    """同族跨状态、跨族同状态**都不许重复**：每条对应一个不同的下一步动作。
+
+    合并文案等于让用户无从下手——尤其是 413 与 415 混在一句时，
+    用户会对着一个「本来就存不了的格式」反复压缩。
     """
-    messages = [pages.UPLOAD_ERRORS[s] for s in REQUIRED_STATUS]
-    assert len(set(messages)) == len(messages), f"有重复文案：{messages}"
+    messages = [message for _family, _status, message in ALL_MESSAGES]
+    assert len(messages) == 9
+    assert len(set(messages)) == 9, f"有重复文案：{messages}"
+
+
+def test_两族的413文案不串() -> None:
+    """413 是唯一按族分两句的（上限不同），且两句必须各自提到自己的族。
+
+    串了的表现是「文件的 413 说『这张图太大了』」——一个不会报错、只会让
+    用户困惑的错。
+    """
+    assert "图" in pages.UPLOAD_ERRORS["image"][413]
+    assert "文件" in pages.UPLOAD_ERRORS["file"][413]
+    assert "文件" not in pages.UPLOAD_ERRORS["image"][413]
 
 
 # ── 三个入口共用一个 uploadOne ─────────────────────────────
@@ -217,10 +283,39 @@ def test_粘贴不传filename_拖拽与点选传(html: str) -> None:
 def test_前端本地预检文件大小(html: str) -> None:
     """后端回 413 时会立刻关连接，部分浏览器把那一幕报成「网络错误」，
     中文文案就丢了。本地预检让 99% 的超限在发请求之前被拦下。
+
+    预检的上限**按族取**（图片 16 MiB / 文件 64 MiB）：只用一个上限的表现是
+    「一个 30 MiB 的 PDF 在本地就被拦下，而后端明明收 64 MiB」——用户会以为
+    这个库不支持大文件。
     """
     script = _script(html)
-    assert "file.size > KB_UPLOAD_MAX_BYTES" in script
-    assert "KB_UPLOAD_ERRORS[413]" in script
+    assert "file.size > limitOf(family)" in script
+    assert "KB_UPLOAD_MAX_FILE_BYTES" in script
+    assert "errTextFor(family, 413)" in script
+
+
+def test_前端按族取文案_取不到再按any(html: str) -> None:
+    """两级取值写在 `errTextFor` 一处。
+
+    写两遍（一处按族、一处按 any）的后果是「507 在图片上传时提示、在文件上传
+    时不提示」——而两族的 507 是同一句话（磁盘满），走的是同一条写盘代码。
+    """
+    script = _script(html)
+    assert "function errTextFor(family, status)" in script
+    assert "KB_UPLOAD_ERRORS[family]" in script
+    assert "KB_UPLOAD_ERRORS.any" in script
+
+
+def test_前端族只用来选文案(html: str) -> None:
+    """`familyOf` 只看 `file.type`，且**不用来选分支**。
+
+    这条钉的是「判断的归属」：若前端开始自己选端点或加 query 参数，服务端就
+    不再是族的唯一判定者，而「拖进来的 PDF 走了图片分支」这类错话会回来。
+    """
+    script = _script(html)
+    assert "function familyOf(file)" in script
+    assert "/api/items/upload/file" not in script, "不许按族开第二个端点"
+    assert "?kind=" not in script, "不许把族交给 query 参数"
 
 
 def test_本地预检的上限与后端同一个数(html: str) -> None:
@@ -228,21 +323,26 @@ def test_本地预检的上限与后端同一个数(html: str) -> None:
     from kb.media import config
 
     assert pages.UPLOAD_MAX_BYTES == config.UPLOAD_MAX_BYTES
-    assert str(config.UPLOAD_MAX_BYTES) in html, "上限数字没有渲染进页面"
+    assert pages.UPLOAD_FILE_MAX_BYTES == config.UPLOAD_FILE_MAX_BYTES
+    assert str(config.UPLOAD_MAX_BYTES) in html, "图片上限数字没有渲染进页面"
+    assert str(config.UPLOAD_FILE_MAX_BYTES) in html, "文件上限数字没有渲染进页面"
 
 
 def test_413的文案里的数字是从config拼出来的() -> None:
-    """文案里**不许**出现一个与 `UPLOAD_MAX_BYTES` 无关的数字。
+    """**两族各验一次**：16 与 64 都必须来自常量。
 
-    写死「上限 16 MB」的后果不是编译错误，而是「改了口径忘了改文案」：用户看到
-    「上限 16 MB」、实际只收 8 MB，他会一直压不到能传为止，而没有任何东西报错。
-    所以 413 的文案由 `UPLOAD_MAX_MB` 拼出来，这条用例把它钉住。
+    文案里出现一个与 `config` 无关的数字，后果不是编译错误，而是「改了口径
+    忘了改文案」：用户看到「上限 16 MB」、实际只收 8 MB，他会一直压不到能传
+    为止，而没有任何东西报错。
     """
     from kb.media import config
 
-    limit_mb = config.UPLOAD_MAX_BYTES // (1024 * 1024)
-    assert pages.UPLOAD_MAX_MB == limit_mb
-    assert f"上限 {limit_mb} MB" in pages.UPLOAD_ERRORS[413]
+    image_mb = config.UPLOAD_MAX_BYTES // (1024 * 1024)
+    file_mb = config.UPLOAD_FILE_MAX_BYTES // (1024 * 1024)
+    assert pages.UPLOAD_MAX_MB == image_mb
+    assert pages.UPLOAD_FILE_MAX_MB == file_mb
+    assert f"上限 {image_mb} MB" in pages.UPLOAD_ERRORS["image"][413]
+    assert f"上限 {file_mb} MB" in pages.UPLOAD_ERRORS["file"][413]
 
 
 def test_提交框的占位符提到了截图入口(html: str) -> None:
@@ -334,3 +434,104 @@ def test_脚本里的中文是原文不是转义(html: str) -> None:
     script = _script(html)
     assert "\\u" not in script.split("KB_UPLOAD_ERRORS")[1].split(";")[0]
     assert "这张图太大了" in script
+
+
+# ── M1-04 判据 1：首页入口把「文件」也写出来了 ──────────────
+
+
+def test_首页说明行列出了文件类型(html: str) -> None:
+    """说明行必须把「支持哪些」写全：只说「支持上传」，用户不知道自己手里的
+    `.docx` 能不能进来，只能试。
+
+    同时断言 `accept` 的新取值与两个既有入口词（「粘贴链接」「截图」）还在
+    ——后者是 M1-01/M1-03 的用户可见契约，本轮只许追加、不许替换。
+    """
+    assert 'accept="image/png' in html
+    assert ".pdf" in html and ".docx" in html and ".zip" in html
+    assert "选文件" in html
+    assert "zip 压缩包" in html
+    # 既有入口的两个词（`tests/test_items_core.py` 也断言它们）
+    assert "粘贴链接" in html
+    assert "截图" in html
+
+
+def test_进度文案带计数(html: str) -> None:
+    """串行上传时按钮上要显示「存第 2 个（共 3 个）…」。
+
+    文件比图大得多，串行三个 64 MiB 在局域网外要几十秒——只有一个「存…」的话
+    用户会以为卡死，然后刷新页面，于是前两个的上传白费。
+    """
+    script = _script(html)
+    assert "存第 ' + (i + 1) + ' 个（共 ' + picked.length + ' 个）…" in script
+
+
+def test_一次最多二十个(html: str) -> None:
+    """PRD 未规定这个数（M1-03 设计 §10 第 4 条），沿用 20。
+
+    **只在前端生效**：一个请求一个 blob，后端不知道「这一批」有几个。
+    不按族分设第二个上限（20 × 64 MiB = 1.28 GB 一次批量，磁盘受得住），
+    理由见 M1-04 设计 §8.4。
+    """
+    assert pages.UPLOAD_MAX_FILES == 20
+    assert "一次最多" in html
+    assert "KB_UPLOAD_MAX_FILES" in html
+
+
+def test_文件不做本地预览(html: str) -> None:
+    """`URL.createObjectURL` 一个 PDF 之后 `<img>` 是空的，用户会以为没传进去。
+
+    预览只给图片（M7-01 的卡片网格才有缩略图），这条钉住「不要顺手给所有文件
+    都调 previewOf」。
+    """
+    script = _script(html)
+    assert "if (familyOf(file) !== 'image') return;" in script
+
+
+# ── M1-04 判据 3：列表副标题按 kind 回落 ────────────────────
+
+
+def _summary(**kwargs: object) -> object:
+    """造一条 `ItemSummary`。只填被测字段，其余给安全的默认值。"""
+    from datetime import datetime, timezone
+
+    from kb.store.items import ItemSummary
+
+    base = dict(
+        id=1,
+        kind="link",
+        url=None,
+        title="一条内容",
+        source_domain="",
+        saved_at=datetime(2026, 11, 29, tzinfo=timezone.utc),
+        status="done",
+        read_status="unread",
+    )
+    base.update(kwargs)
+    return ItemSummary(**base)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(("kind", "expected"), [("file", "文件"), ("image", "图片")])
+def test_列表副标题按kind回落(kind: str, expected: str) -> None:
+    """`kind='file'` 的条目副标题是「文件」、`kind='image'` 是「图片」。
+
+    改之前两者都显示「纯文字」（它们的 `source_domain` 是空串）——那是错的，
+    而且是最容易被当成「文件没进去」的那种错：用户传了一份 PDF，列表里写
+    「纯文字」。
+    """
+    row = pages._item_row(_summary(kind=kind, title="季度报告.pdf"))  # noqa: SLF001
+    assert expected in row
+    assert "纯文字" not in row
+
+
+def test_列表副标题对link仍回落纯文字() -> None:
+    """有域名的仍然是域名，没有域名的非图片非文件条目仍然回落「纯文字」。
+
+    这条防「把回落写成一个 `else: '文件'`」——那会让每一条笔记都写着「文件」。
+    """
+    row = pages._item_row(_summary(kind="link"))  # noqa: SLF001
+    assert "纯文字" in row
+
+    with_domain = pages._item_row(  # noqa: SLF001
+        _summary(kind="link", source_domain="example.com")
+    )
+    assert "example.com" in with_domain

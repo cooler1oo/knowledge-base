@@ -95,3 +95,47 @@ def test_输出族表的键与mime表的键完全相同() -> None:
         assert sniff.mime_for_format(out_format) is not None, (
             f"输出族里的 {out_format} 在 sniff 里没有 mime"
         )
+
+
+# ── M1-04：role='doc' 的交叉检查（文件族没有解码器当第二道闸门）──────
+
+
+@pytest.mark.parametrize(
+    "mime",
+    [
+        "application/pdf",
+        "application/zip",
+        "application/msword",
+        "application/vnd.ms-excel",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ],
+)
+def test_文件族六个mime都能当doc角色(mime: str) -> None:
+    """`filetype.FILE_MIMES` 的每一个值都必须过 `role='doc'` 的前缀表。
+
+    少登记一个的表现是「这种文件能判定但存不下来」，而两处都不报错。
+    """
+    assert sniff.mime_matches_role(mime, "doc") is True
+
+
+@pytest.mark.parametrize("mime", ["text/html", "text/plain", "image/png", ""])
+def test_白名单外的mime不能当doc角色(mime: str) -> None:
+    """**这条不是冗余，是文件族的第二道闸门。**
+
+    图片族有「Pillow 解码成功」当第二道闸门——伪造不出一个 Pillow 能解码成
+    PNG 的 HTML。文件族没有解码器，所以 `api/upload.py` 在拿到
+    `filetype.mime_of_file` 的返回值之后要再过一遍这里。将来有人往
+    `FILE_MIMES` 里加了 `text/plain`，这条会立刻拦下；而
+    `attachments_role_allowed` 的 CHECK 只校验 `role` 字符串，拦不住 mime。
+    """
+    assert sniff.mime_matches_role(mime, "doc") is False
+
+
+def test_doc角色不接受视频与音频前缀() -> None:
+    """`role='doc'` 只接受四个 application 前缀，不是「任意非图片」。
+
+    写成「非 image/ 即可」的后果是「一段 mp4 声明成文件就能入库」。
+    """
+    assert sniff.mime_matches_role("video/mp4", "doc") is False
+    assert sniff.mime_matches_role("audio/mpeg", "doc") is False

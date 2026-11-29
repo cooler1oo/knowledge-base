@@ -1,4 +1,4 @@
-"""上传端到端：真库 + 真文件 + 真 app（M1-03 T05 判据 3/4/5）。
+"""上传端到端：真库 + 真文件 + 真 app（M1-03 T05 判据 3/4/5 + M1-04 T05 判据 4~7）。
 
 连不上 Postgres 时整个模块 skip。平板上跑：
 
@@ -13,24 +13,35 @@ KB_PG_HOST=127.0.0.1 KB_PG_USER=u0_a201 python -m pytest tests/test_upload_e2e_p
 | 层 | 验了什么 | 验不了什么 |
 |---|---|---|
 | `test_api_upload.py` | 状态码、参数、幂等分支（假 pool） | 真 SQL 的返回形状、FK 时序、CHECK 约束 |
+| `test_api_upload_file.py` | 文件族的分派、文案、响应头（假 pool） | 六个 mime 过不过 `attachments_mime_allowed` 的 CHECK |
 | `test_store_uploads_pg.py` | 真库的三个函数 | handler 有没有把它们接对 |
 | `test_media_encode_upload.py` | 真 Pillow 的重编码 | 落盘的字节与库里那一行对不对得上 |
 
-**只有这一层能回答「用户粘一张图，最后能不能在浏览器里看到它」**：
+**只有这一层能回答「用户拖进来一个 PDF，最后能不能在浏览器里下载它」**：
 POST → attachments 行 → `GET /api/media/{key}` 200 且 `Content-Type` 对得上
-（对齐技术方案 T9 的判据形态）。
+（对齐技术方案 T9 的判据形态：**M1-04 的交付判据**）。
 
 ## ⚠️ 判据 1 若红（`test_上传后能在媒体端点读回来` 报 FK 错）
 
-说明 `uploads.insert_uploaded_image` 里「单语句写三表」的触发器时序判断在真
-PG 上不成立。按 M1-03 设计 §3.5.1 的**退化方案 C** 改（三条语句 +
+说明 `uploads.insert_uploaded_attachment` 里「单语句写三表」的触发器时序判断在
+真 PG 上不成立。按 M1-03 设计 §3.5.1 的**退化方案 C** 改（三条语句 +
 `props.uploadPending` 标记 + 用户重粘），**不许**改成 `soft_delete` +
 `purge_item` 兜底（无事务的两次往返，回收站里会出现用户没删过的记录）。
+
+## 素材的体积要求只写在真正需要它的用例上
+
+`_photo()` 的 `min_bytes` 参数是**显式**的（2026-11-29 真机踩过：把「素材必须
+≥1 MiB」写进 `_photo()` 本体，于是所有小尺寸调用点在真库上全部
+AssertionError，而本机无 PG → 整份文件 skip → 这条永远不红）。
+M1-04 新增的两条同一口径：只有「50 MiB 的 zip」那条需要真实量级，
+其余用几百字节的假样本就够（本轮的判定不解压、不解析结构）。
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
+import zipfile
 from collections.abc import Iterator
 from io import BytesIO
 from pathlib import Path
@@ -404,8 +415,6 @@ def test_上传的是重编码后的字节而不是原始请求体(client: TestC
     **不需要 `min_bytes`**：这条的性质是「落盘字节 ≠ 请求体」，与体积无关；
     真实量级由 `test_上传后能在媒体端点读回来` 覆盖（它传 `min_bytes=1 MiB`）。
     """
-    import hashlib
-
     from PIL import PngImagePlugin
 
     info = PngImagePlugin.PngInfo()
@@ -426,3 +435,249 @@ def test_上传的是重编码后的字节而不是原始请求体(client: TestC
     assert on_disk != body, "落盘字节与请求体相同，说明 rewrite 被短路了"
     assert Image.open(BytesIO(on_disk)).size == Image.open(BytesIO(body)).size
     assert hashlib.sha256(on_disk).hexdigest() != hashlib.sha256(body).hexdigest()
+
+
+# ══════════════════════════════════════════════════════════════
+# M1-04：文件族端到端（T05 判据 4~7）
+# ══════════════════════════════════════════════════════════════
+
+PDF_MIME = "application/pdf"
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _zip_file(names: list[str], payload: bytes = b"") -> bytes:
+    """现造一个 zip 容器（docx/xlsx/普通 zip 的差别只在条目名）。"""
+    buf = BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as archive:
+        for name in names:
+            archive.writestr(name, payload)
+    return buf.getvalue()
+
+
+def _fake_pdf(*, size: int = 2 * 1024 * 1024) -> bytes:
+    """**约 2 MiB 的 PDF**（T9 判据的量级）。
+
+    内容是 `%PDF-` 头 + 随机字节：本轮不解析 PDF 结构（只读 5 字节魔数），
+    而这条要验的是「字节原样落盘 + 能从媒体端点取回来 + mime 正确」，
+    与 PDF 是否合法无关。随机字节让它不可压缩、量级接近真实扫描件。
+    """
+    head = b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n"
+    body = os.urandom(size - len(head))
+    return head + body
+
+
+def _attachment_row(conn, item_id: int) -> tuple[str, str, str, int, bool, bool]:
+    """`(storage_key, mime, role, size_bytes, width_is_null, height_is_null)`。"""
+    rows = conn.run(
+        "select storage_key, mime, role, size_bytes, width, height "
+        "from attachments where item_id = :i",
+        i=item_id,
+    )
+    assert len(rows) == 1, f"附件行数不对：{rows}"
+    row = rows[0]
+    return (
+        str(row[0]),
+        str(row[1]),
+        str(row[2]),
+        int(str(row[3])),
+        row[4] is None,
+        row[5] is None,
+    )
+
+
+def test_上传PDF后能在媒体端点读回来(client: TestClient, fresh_db, media_root: Path):
+    """**M1-04 T05 判据 4 = 技术方案 T9 的勾选项（本轮的交付判据）。**
+
+    POST 一份约 2 MiB 的 PDF →
+    ① `attachments` 里 `mime='application/pdf'`、`role='doc'`、`width/height` 为空
+    ② `GET /api/media/{key}` **200**、`Content-Type: application/pdf`
+    ③ 带 `Content-Disposition: attachment`（浏览器不内联解析我们存的文件）
+    ④ 落盘字节与上传字节**逐字节相同**（sha256 双向比对）
+
+    ④ 是本轮唯一能证明「文件不重编码」的断言。图片路径的落盘字节**不等于**
+    请求体（要剥 EXIF），而文件路径必须相等——两者的指纹口径不同但都成立，
+    这条把文件那一半钉住。
+    """
+    body = _fake_pdf()
+
+    response = client.post(
+        UPLOAD_PATH + "?filename=%E6%8A%A5%E5%91%8A.pdf",
+        content=body,
+        headers={"Content-Type": PDF_MIME},
+    )
+
+    assert response.status_code == 201, response.text
+    payload = response.json()
+    assert payload["kind"] == "file"
+    assert payload["primaryMedia"] is None
+    assert payload["duplicate"] is False
+
+    conn = connect(fresh_db)
+    try:
+        key, mime, role, size_bytes, width_null, height_null = _attachment_row(
+            conn, payload["id"]
+        )
+        assert mime == PDF_MIME
+        assert role == "doc"
+        assert size_bytes == len(body)
+        assert width_null and height_null, "文件没有像素尺寸，必须写 null"
+        assert key == payload["mediaKey"]
+
+        item = conn.run(
+            "select kind, title, primary_media from items where id = :i",
+            i=payload["id"],
+        )[0]
+        assert str(item[0]) == "file"
+        assert str(item[1]) == "报告.pdf", "文件的标题必须保留扩展名"
+        assert item[2] is None, "文件条目的 primary_media 必须是 null"
+    finally:
+        conn.close()
+
+    on_disk = (media_root / key).read_bytes()
+    assert hashlib.sha256(on_disk).hexdigest() == hashlib.sha256(body).hexdigest(), (
+        "落盘字节与上传字节不同——文件路径不该重编码"
+    )
+
+    media = client.get(f"/api/media/{key}")
+    assert media.status_code == 200, media.text
+    assert media.headers["content-type"] == PDF_MIME
+    assert media.headers["content-disposition"].startswith("attachment;")
+    assert media.headers["x-content-type-options"] == "nosniff"
+    assert media.content == body
+
+
+def test_同一份PDF再上传是200且条目数不变(client: TestClient, fresh_db):
+    """T05 判据 5：第二次上传 → 200 duplicate，`count(*) from items` 不变。
+
+    文件路径的幂等比图片更强：指纹对**原始字节**算，所以任何客户端上传同一份
+    文件都会算出同一个 sha256（图片路径依赖重编码可复现）。
+    """
+    body = _fake_pdf()
+    first = client.post(UPLOAD_PATH, content=body, headers={"Content-Type": PDF_MIME})
+    assert first.status_code == 201, first.text
+
+    conn = connect(fresh_db)
+    try:
+        before = int(str(conn.run("select count(*) from items")[0][0]))
+    finally:
+        conn.close()
+
+    second = client.post(UPLOAD_PATH, content=body, headers={"Content-Type": PDF_MIME})
+
+    assert second.status_code == 200, second.text
+    assert second.json()["duplicate"] is True
+    assert second.json()["id"] == first.json()["id"]
+    assert second.json()["kind"] == "file"
+    assert second.json()["primaryMedia"] is None
+
+    conn = connect(fresh_db)
+    try:
+        after = int(str(conn.run("select count(*) from items")[0][0]))
+    finally:
+        conn.close()
+    assert after == before, "幂等命中却新增了条目"
+
+
+def test_只入队index_文件族也没有别的步骤(client: TestClient, fresh_db):
+    """文件条目的 `jobs` 只有一条 `index`（M1-04 设计 §8.3）。
+
+    `fetch` 会让条目带上「抓取失败」（它没有 URL）、`summarize` 会在没配 AI 时
+    把它永久推后 30 分钟、`ocr` 不在 `SUPPORTED_STEPS` 里会导致
+    `mark_failed` 并在 3 次后显示「处理失败」。
+    """
+    item_id = client.post(
+        UPLOAD_PATH, content=_fake_pdf(size=4096), headers={"Content-Type": PDF_MIME}
+    ).json()["id"]
+
+    conn = connect(fresh_db)
+    try:
+        jobs = conn.run("select step, state from jobs where item_id = :i", i=item_id)
+    finally:
+        conn.close()
+
+    assert [(str(r[0]), str(r[1])) for r in jobs] == [("index", "pending")]
+
+
+def test_docx与xlsx落库的mime与扩展名(client: TestClient, fresh_db, media_root: Path):
+    """T05 判据 6：真 docx / 真 xlsx（`zipfile` 现造）→ OOXML 的两个全名。
+
+    这条同时验「六个 mime 真的能过 `attachments_mime_allowed` 的 CHECK」：
+    OOXML 的两个全名是最长的两个值，若 CHECK 的正则漏了它们，插入会被 PG 拒，
+    而本机的假 pool 永远不会发现。
+    """
+    docx = _zip_file(["[Content_Types].xml", "word/document.xml"], b"<xml/>")
+    xlsx = _zip_file(["[Content_Types].xml", "xl/workbook.xml"], b"<xml/>")
+
+    docx_resp = client.post(
+        UPLOAD_PATH + "?filename=%E6%8A%A5%E5%91%8A.docx",
+        content=docx,
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    xlsx_resp = client.post(
+        UPLOAD_PATH + "?filename=%E8%A1%A8%E6%A0%BC.xlsx",
+        content=xlsx,
+        headers={"Content-Type": "application/octet-stream"},
+    )
+
+    assert docx_resp.status_code == 201, docx_resp.text
+    assert xlsx_resp.status_code == 201, xlsx_resp.text
+    assert docx_resp.json()["mediaKey"].endswith(".docx")
+    assert xlsx_resp.json()["mediaKey"].endswith(".xlsx")
+
+    conn = connect(fresh_db)
+    try:
+        docx_row = _attachment_row(conn, docx_resp.json()["id"])
+        xlsx_row = _attachment_row(conn, xlsx_resp.json()["id"])
+    finally:
+        conn.close()
+
+    assert docx_row[1] == DOCX_MIME
+    assert xlsx_row[1] == XLSX_MIME
+    assert docx_row[0].endswith(".docx") and xlsx_row[0].endswith(".xlsx")
+
+
+def test_五十MiB的zip能存下来且哈希一致(client: TestClient, fresh_db, media_root: Path):
+    """T05 判据 7：**50 MiB 的 zip 能存下来**，`size_bytes` 与 sha256 都对得上。
+
+    这条验的是「流式写盘没有把文件写坏」：一个 50 MiB 的文件如果 `.part` 与
+    `os.replace` 之间出错（或者 `Spool.write` 少写了一块），sha256 必然不等。
+    本机验不了——`tmp_path` 的分区行为与平板不同，而且这条要真的写 50 MiB。
+
+    ## 素材为什么是 ZIP_STORED 的单条目
+
+    压缩包会压缩，而我们要的是**文件本身 50 MiB**（验的是写盘量级）。
+    单条目也让中央目录很小（远低于 4 MiB 闸门），于是这条只验写盘，
+    不会因为条目表太大而 415。
+    """
+    payload = os.urandom(50 * 1024 * 1024)
+    body = _zip_file(["big.bin"], payload)
+
+    response = client.post(
+        UPLOAD_PATH + "?filename=big.zip",
+        content=body,
+        headers={"Content-Type": "application/zip"},
+    )
+
+    assert response.status_code == 201, response.text
+    assert response.json()["mediaKey"].endswith(".zip")
+
+    on_disk = (media_root / response.json()["mediaKey"]).read_bytes()
+    assert len(on_disk) == len(body)
+    assert hashlib.sha256(on_disk).hexdigest() == hashlib.sha256(body).hexdigest()
+
+    conn = connect(fresh_db)
+    try:
+        key, mime, role, size_bytes, width_null, height_null = _attachment_row(
+            conn, response.json()["id"]
+        )
+    finally:
+        conn.close()
+    assert mime == "application/zip"
+    assert role == "doc"
+    assert size_bytes == len(body)
+    assert width_null and height_null
+
+    media = client.get(f"/api/media/{key}")
+    assert media.status_code == 200
+    assert media.headers["content-type"] == "application/zip"

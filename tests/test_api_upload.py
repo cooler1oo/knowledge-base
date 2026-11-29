@@ -399,10 +399,18 @@ def test_声明100字节但实际吐20MiB仍然413(tmp_path: Path) -> None:
     服务端可以声明 100 字节然后吐 20 MiB（`kb/ai/transport.py` 的
     `max_response_bytes` 是同一个教训）。所以「边读边累计」是唯一可信的判据，
     而这条用例证明它真的在跑。
+
+    ## 第一块为什么必须以 PNG 魔数开头（M1-04 起）
+
+    族由**内容**判（`filetype.head_family`）。全是 0 的字节判不出族 → 415，
+    于是「20 MiB 到底读了多少」这件事根本走不到。要让这条用例仍然验
+    「边读边累计」，内容必须真的是图片——第一块带上 PNG 魔数，后面十九块
+    是填充。这样 413 的判据（累计超 16 MiB）才被执行到。
     """
-    chunk = b"\x00" * (1024 * 1024)
+    first = _png() + b"\x00" * (1024 * 1024 - len(_png()))
+    rest = b"\x00" * (1024 * 1024)
     request, produced = _direct_request(
-        [chunk] * 20,
+        [first] + [rest] * 19,
         headers={"content-type": "image/png", "content-length": "100"},
     )
     handler = upload_api.upload(
@@ -416,18 +424,22 @@ def test_声明100字节但实际吐20MiB仍然413(tmp_path: Path) -> None:
     assert response.status_code == 413
     assert "上限 16 MB" in response.body.decode()
     # 到上限就停，不该把 20 MiB 全读完
-    assert len(produced) <= config.UPLOAD_MAX_BYTES // len(chunk) + 1
+    assert len(produced) <= config.UPLOAD_MAX_BYTES // len(rest) + 2
 
 
 def test_读完就停不会把整个请求体收进内存(tmp_path: Path) -> None:
-    """`request.stream()` 逐块读，超限立即 `raise` 出循环。
+    """`request.stream()` 逐块读，超限立即停读。
 
     换成 `await request.body()` 的话，拒绝一个 1 GB 的请求这一步自己先吃掉
     1 GB——8 GB 平板上这不是理论问题。
+
+    第一块带 PNG 魔数（理由同上一条）：判不出族的内容会在第 2 块之前就 415，
+    那条路径验不到「边读边累计到上限才停」。
     """
+    first = _png() + b"\x00" * (256 * 1024 - len(_png()))
     chunk = b"\x00" * (256 * 1024)
     request, produced = _direct_request(
-        [chunk] * 100, headers={"content-type": "image/png"}
+        [first] + [chunk] * 99, headers={"content-type": "image/png"}
     )
     handler = upload_api.upload(
         _FakePool(_FakeConn()),  # type: ignore[arg-type]
@@ -445,10 +457,16 @@ def test_读完就停不会把整个请求体收进内存(tmp_path: Path) -> Non
 
 
 def test_HTML字节即使声明image也是415(tmp_path: Path) -> None:
-    """魔数不是图、声明头也不可信 → 415。
+    """魔数不是图、也不是文件 → 415，且**只读了 64 KiB 就停**。
 
     若放它进解码，Pillow 会抛「不是图片」，被映射成 400「这张图打不开」——
     而真实原因是「这根本不是图」。措辞与原因不符会让用户去重存一个 HTML。
+
+    ## 文案为什么是「两族都列」的那一句（M1-04 起）
+
+    判不出族时我们**不知道**用户想传图片还是文件，所以文案把两族的格式都列出来。
+    只列文件族（「只收 PDF、Word…」）的后果是：一个上传 BMP 的用户会以为这个库
+    根本不支持图片。这一句是设计 §8.2「判不出族 → 415」的唯一友好写法。
     """
     response = _client(tmp_path).post(
         UPLOAD_PATH,
@@ -457,18 +475,31 @@ def test_HTML字节即使声明image也是415(tmp_path: Path) -> None:
     )
 
     assert response.status_code == 415, response.text
-    assert "只收 PNG" in response.json()["error"]
+    message = response.json()["error"]
+    assert "只收图片" in message, f"415 文案没有列出收什么：{message}"
+    assert "PDF" in message
+    # 不回显客户端声明的 mime：它对用户没有意义，还会让「服务端在读我的头」变得可疑
+    assert "text/html" not in message
 
 
-def test_声明image但字节不是图时是400(tmp_path: Path) -> None:
-    """客户端撒一个假的 `Content-Type: image/png`：**400 而不是 415**。
+def test_声明image但字节不是图时是415(tmp_path: Path) -> None:
+    """客户端撒一个假的 `Content-Type: image/png`，字节却是 HTML → **415**。
 
-    这是刻意的漏斗行为（设计 §6.3 + §3.3）：声明头 `image/*` 是「可采信」的，
-    所以第 ① 层**不**早退；真正解码时 Pillow 说「这不是图」→
-    `BrokenImageError`，而它的定义就写着「伪装成图的非图片字节 → 400」。
+    ## 这条在 M1-04 改过一次口径，理由要留下
 
-    为什么不改成 415：靠声明头与魔数的组合去猜「它本来想传什么格式」，
-    猜错就把「这张图坏了」说成「这个格式存不了」，用户会去换一张同样的图。
+    M1-03 的行为是 400：声明头 `image/*` 是「可采信」的，所以第 ① 层不早退，
+    字节进了解码器，Pillow 说「这不是图」→ `BrokenImageError` → 400。
+
+    M1-04 起**族的判定只由字节给出**（设计 §2.1 / §12）：声明头不再决定
+    走哪个分支，而这段字节既不像图片也不像文件 → 「判不出族」→ 415
+    （设计 §8.1 第 3 步、§8.2 第一行）。声明头唯一还起作用的地方是
+    `Content-Length` 预判时选 413 的那一句文案。
+
+    ## 真正需要 400 的那一类没有被这条改动影响
+
+    「文件头完好、中段坏了」的截断图片仍然走图片族（魔数认得出来），
+    仍然由解码器给出 400 —— 见 `test_截断的PNG是400而不是415`。
+    这两条合起来说明 415/400 的分界（换文件 vs 重传）仍然成立。
     """
     response = _client(tmp_path).post(
         UPLOAD_PATH,
@@ -476,7 +507,7 @@ def test_声明image但字节不是图时是400(tmp_path: Path) -> None:
         headers={"Content-Type": "image/png"},
     )
 
-    assert response.status_code == 400
+    assert response.status_code == 415, response.text
 
 
 def test_BMP等未登记格式是415(tmp_path: Path) -> None:
@@ -742,14 +773,14 @@ def test_clean_filename的六步(raw: str, expected: str) -> None:
     `.bashrc` 那一行是「去掉最后一个扩展名」与 `os.path.splitext` 的区别：
     后者会把整个名字吃掉变成空串。
     """
-    assert upload_api.clean_filename(raw) == expected
+    assert upload_api.clean_filename(raw, keep_ext=False) == expected
 
 
 def test_clean_filename按字符数截断而不是报错() -> None:
     """超长文件名截断而不报错——文件名不是功能，为它回 400 是拿用户的耐心
     换一个他没做错的事。
     """
-    cleaned = upload_api.clean_filename("a" * 900 + ".png")
+    cleaned = upload_api.clean_filename("a" * 900 + ".png", keep_ext=False)
     assert len(cleaned) == upload_api.TITLE_LIMIT
 
 
@@ -759,7 +790,7 @@ def test_clean_filename不吃控制字符与换行() -> None:
     留着它们的后果不是安全漏洞（`pages.py` 全过 `html.escape`），而是标题里
     出现一段看不见的东西，用户没法解释「为什么这两条看起来一样却搜不一样」。
     """
-    assert upload_api.clean_filename("a\x00b\x1bc\nd.png") == "abcd"
+    assert upload_api.clean_filename("a\x00b\x1bc\nd.png", keep_ext=False) == "abcd"
 
 
 # ── 判据 11：没有偷偷用 multipart ──────────────────────────

@@ -186,6 +186,78 @@ def test_ext_mapping_covers_every_sniffable_image():
         assert sniff.mime_matches_role(mime, "cover"), f"{mime} 过不了 cover 的角色判定"
 
 
+# ── 文件族（M1-04）：六行新映射 + is_previewable ──────────────
+
+#: 六个文件 mime 与它们的扩展名。**这张表就是设计的白名单**，
+#: 与 `filetype.FILE_MIMES` 一一对应（那一条一致性在
+#: `tests/test_media_filetype.py` 里双向验）。
+FILE_EXT = (
+    ("application/pdf", "pdf"),
+    ("application/zip", "zip"),
+    ("application/msword", "doc"),
+    ("application/vnd.ms-excel", "xls"),
+    (
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "docx",
+    ),
+    (
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "xlsx",
+    ),
+)
+
+
+@pytest.mark.parametrize(("mime", "ext"), FILE_EXT)
+def test_文件mime的扩展名能被KEY_RE接受(mime: str, ext: str) -> None:
+    """**这条防「加了一个 6 字母扩展名导致 key 被 `/api/media` 拒」。**
+
+    `KEY_RE` 的扩展名部分是 `[a-z0-9]{1,5}`。加一个 `docx`（4 位）没问题，
+    但下一个格式若是 `xhtml`（5 位，刚好过）或 `tar.gz`（两段，不过），
+    表现会是「文件存进去了、`/api/media` 永远 404」——两处都不报错。
+    """
+    assert layout.ext_for_mime(mime) == ext
+
+    key = layout.storage_key(7, SHA, ext)
+    assert layout.is_valid_key(key), f"{mime} 派生出的 key 过不了 KEY_RE：{key}"
+
+
+@pytest.mark.parametrize(
+    ("mime", "expected"),
+    [
+        # 图片：可内联。M7-01 的大图预览与 M10-08 的看图都要「点开即显示」。
+        ("image/png", True),
+        ("image/jpeg", True),
+        # 文件族：一律不可内联 → `/api/media` 加 Content-Disposition: attachment
+        ("application/pdf", False),
+        ("application/zip", False),
+        ("application/msword", False),
+        (
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            False,
+        ),
+        # 白名单外的一律不可预览（安全的那一侧）
+        ("text/html", False),
+        ("video/mp4", False),
+        ("", False),
+    ],
+)
+def test_is_previewable只有图片可内联(mime: str, expected: bool) -> None:
+    """判定写成「图片之外一律不可预览」而不是「列出六个文件 mime」。
+
+    将来加新文件格式时，漏登记的表现是「新格式默认按附件下载」（安全），
+    而不是「默认内联打开」（危险——浏览器会解析我们存的文件）。
+    """
+    assert layout.is_previewable(mime) is expected
+
+
+def test_is_previewable剥掉charset参数() -> None:
+    """`mime_for_key` 今天不带参数，但判错一侧的代价是「浏览器开始解析我们
+    存的文件」，不该靠「上游一定干净」来保证。
+    """
+    assert layout.is_previewable("image/png; charset=binary") is True
+    assert layout.is_previewable("text/html; charset=utf-8") is False
+
+
 # ── 模块 import 不得依赖环境 ─────────────────────────────────
 
 
