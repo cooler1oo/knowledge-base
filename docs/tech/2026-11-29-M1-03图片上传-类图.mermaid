@@ -1,0 +1,168 @@
+classDiagram
+    direction LR
+
+    %% ── 值对象：全部 frozen，无行为 ──────────────────────────
+    class StoredBlob {
+        <<frozen dataclass>>
+        +str role
+        +str storage_key
+        +str mime
+        +int size_bytes
+        +int width
+        +int height
+        +int duration_sec
+        +str sha256
+        +int sort_order
+    }
+
+    class UploadReply {
+        <<frozen dataclass>>
+        +int item_id
+        +int primary_media
+        +str media_key
+        +bool duplicate
+    }
+
+    %% ── 异常：三类结局，对应三个状态码 ────────────────────────
+    class EncodeError {
+        <<exception>>
+    }
+    class UnsupportedImageError {
+        <<exception>>
+        格式不支持 → 415
+    }
+    class BrokenImageError {
+        <<exception>>
+        声称是图但解不开 → 400
+    }
+
+    %% ── 媒体层：算 key、写盘、重编码。不 import kb.store ────────
+    class ImageEncoder {
+        <<Protocol>>
+        +normalize(data, long_side, max_bytes) tuple
+        +rewrite(data, long_side, max_bytes, max_pixels) tuple
+    }
+
+    class PillowEncoder {
+        +normalize(data, long_side, max_bytes) tuple
+        +rewrite(data, long_side, max_bytes, max_pixels) tuple
+        -_probe(data, Image) tuple
+        -_guard_pixels(width, height, max_pixels) None
+        -_render(data, long_side, flatten, Image) Image
+        -_encode(image, max_bytes) tuple
+        +_save_as(image, fmt, quality) bytes
+    }
+
+    class sniff {
+        <<module·纯函数>>
+        +sniff_mime(data, header_value) tuple
+        +mime_matches_role(mime, role) bool
+        +mime_for_format(pillow_format) str
+    }
+
+    class layout {
+        <<module·纯函数>>
+        +storage_key(item_id, content_sha256, ext) str
+        +is_valid_key(key) bool
+        +ext_for_mime(mime) str
+    }
+
+    class config {
+        <<module·常量>>
+        +UPLOAD_MAX_BYTES int
+        +UPLOAD_LONG_SIDE int
+        +UPLOAD_TARGET_BYTES int
+        +UPLOAD_MAX_PIXELS int
+        +UPLOAD_QUALITIES tuple
+        +MIN_FREE_BYTES int
+    }
+
+    class persist {
+        <<module·编排>>
+        +encode_bytes(data, role, declared_mime, encoder, profile) tuple
+        +store_bytes(data, role, item_id, declared_mime, media_root, encoder, sort_order) StoredBlob
+        +store_media(specs, item_id, media_root, downloader, encoder, resolver, ...) MediaResult
+        +write_bytes(media_root, key, data) None
+        +free_bytes(media_root) int
+        +production_encoder() ImageEncoder
+        +production_stage(media_root) MediaStage
+        -_one(spec, ...) StoredBlob
+    }
+
+    %% ── 存储层：唯一允许出现写库 SQL 的地方 ────────────────────
+    class uploads_store {
+        <<module·kb/store/uploads.py>>
+        +reserve_ids(conn) tuple
+        +insert_uploaded_image(conn, item_id, attachment_id, storage_key, mime, size_bytes, width, height, sha256, title, step) None
+    }
+
+    class attachments_store {
+        <<module·kb/store/attachments.py>>
+        +find_image_by_sha256(conn, sha256) int
+        +replace_for_item(conn, item_id, blobs) int
+        +mime_for_key(conn, key) str
+        +primary_media_id(conn, item_id) int
+    }
+
+    class jobs_store {
+        <<module·kb/store/jobs.py>>
+        +enqueue(conn, item_id, step) bool
+    }
+
+    class items_store {
+        <<module·kb/store/items.py>>
+        +soft_delete(conn, item_id) DeleteResult
+    }
+
+    %% ── API 层：只做解析、校验、序列化 ────────────────────────
+    class upload_api {
+        <<module·kb/api/upload.py>>
+        +upload(pool, media_root, encoder) Handler
+        -_read_body(request, limit) bytes
+        -_clean_filename(raw) str
+        -_status_for(exc) int
+    }
+
+    class SessionMiddleware {
+        <<既有>>
+        +dispatch(request, call_next) Response
+    }
+
+    class pages {
+        <<module·kb/api/pages.py>>
+        +home_page(username, health, recent) str
+        -uploadOne(file, filename) Promise
+    }
+
+    %% ── 关系 ────────────────────────────────────────────────
+    UnsupportedImageError --|> EncodeError
+    BrokenImageError --|> EncodeError
+    PillowEncoder ..|> ImageEncoder
+
+    persist ..> ImageEncoder : 注入，不自己 import PIL
+    persist ..> sniff : mime 判定
+    persist ..> layout : key 派生
+    persist ..> config : 全部数值
+    persist ..> StoredBlob : 产出
+    persist ..> EncodeError : 抛子类
+
+    PillowEncoder ..> sniff : mime_for_format
+    PillowEncoder ..> config : 质量序列
+
+    upload_api ..> persist : encode_bytes + write_bytes<br/>（一条龙给不出查重的插入点）
+    upload_api ..> uploads_store : reserve_ids / insert_uploaded_image
+    upload_api ..> attachments_store : find_image_by_sha256
+    upload_api ..> ImageEncoder : 构造参数
+    upload_api ..> UploadReply : 产出
+    upload_api ..> StoredBlob : 读 storage_key
+
+    uploads_store ..> items_store : 同一条 SQL 写 items 行
+    uploads_store ..> jobs_store : 同一条 SQL 写 jobs 行
+
+    SessionMiddleware ..> upload_api : 未登录先 401
+
+    pages ..> upload_api : fetch 原始 body
+
+    note for uploads_store "reserve_ids 是「先写盘后插行」的前提：<br/>有了 item_id 才能算 storage_key，<br/>于是失败只留孤儿文件，不留空条目"
+    note for persist "三段：encode_bytes（不写盘，profile 只在它上面）/ store_bytes（下载路径的一条龙，无 profile）/ write_bytes（只写盘）。<br/>上传端点用 encode_bytes + write_bytes，因为查重必须夹在编码与写盘之间"
+    note for PillowEncoder "rewrite 没有「原样返回」分支：<br/>EXIF/GPS 必须剥掉，而<br/>「不重编码」与「剥 EXIF」在 JPEG 上不可兼得"

@@ -1,0 +1,126 @@
+sequenceDiagram
+    autonumber
+    participant FE as 首页脚本<br/>pages.py
+    participant MW as SessionMiddleware
+    participant API as api/upload.py
+    participant Sn as media/sniff
+    participant Enc as media/encode<br/>PillowEncoder
+    participant P as media/persist
+    participant L as media/layout
+    participant US as store/uploads
+    participant AS as store/attachments
+    participant FS as media_root 磁盘
+
+    Note over FE,FS: ── 前置：用户粘一张截图（浏览器侧）──
+    FE->>FE: paste 事件 → clipboardData.items 里<br/>kind=='file' && type.startsWith('image/')
+    alt 剪贴板里只有文字/链接
+        FE->>FE: 什么都不做（不 preventDefault）<br/>现有 composer 行为原样保留
+    else 拿到图片 File
+        FE->>FE: preventDefault() + URL.createObjectURL(file) 显示本地预览
+        FE->>FE: file.size > 16 MiB ? 直接提示「这张图太大了」
+    end
+
+    FE->>MW: POST /api/items/upload?filename=截图.png<br/>Content-Type: image/png，body = 原始字节
+    MW->>MW: 路径不在 PUBLIC_PATHS → 校验 Cookie 会话
+    alt 未登录
+        MW-->>FE: 401 {"error":"未登录"}（body 一个字节都没读）
+    end
+
+    MW->>API: 已登录，进入 handler
+    API->>API: ① Content-Length 存在且 > UPLOAD_MAX_BYTES → 413
+    API->>API: ② 逐块读 request.stream()，边读边累计
+    alt 累计 > UPLOAD_MAX_BYTES
+        API-->>FE: 413「图片太大：上限 16 MB，这张 23.4 MB」
+        Note over API: 停在半路返回。前端已做 size 预检，<br/>这条路只在有人绕过页面时才走到
+    end
+    API->>API: ③ 请求体为空 → 400
+
+    API->>Sn: ④ sniff_mime(data, Content-Type)
+    alt 声明头与魔数都不像图（如 text/html 错误页、SVG）
+        Sn-->>API: None
+        API-->>FE: 415「不支持这种图片格式」
+    end
+    Sn-->>API: (mime, 'header'|'magic')  ← 只用于早退
+
+    API->>P: ⑤ free_bytes(media_root)
+    alt 剩余 < MIN_FREE_BYTES(1 GiB)
+        P-->>API: 800 MB
+        API-->>FE: 507「平板空间不够了（剩余 0.8 GB）」
+    end
+
+    API->>P: ⑥ encode_bytes(data, role='image', declared_mime, profile='upload')
+    P->>Enc: rewrite(data, UPLOAD_LONG_SIDE, UPLOAD_TARGET_BYTES, UPLOAD_MAX_PIXELS)
+    Enc->>Enc: Image.open().size（不解码像素）
+    alt w*h > UPLOAD_MAX_PIXELS(50 MP)
+        P-->>API: UnsupportedImageError（解压炸弹在 load() 之前被拒）
+        API-->>FE: 415
+    end
+    Enc->>Enc: Image.format 不在 {JPEG,PNG,GIF,WEBP,AVIF}
+    alt 未登记格式（BMP/TIFF…）
+        P-->>API: UnsupportedImageError
+        API-->>FE: 415
+    end
+    Enc->>Enc: load() 真正解码 → 损坏在这里暴露
+    alt 解码失败
+        P-->>API: BrokenImageError
+        API-->>FE: 400「这张图打不开（可能已损坏）」
+    end
+    Enc->>Enc: seek(0) 取第一帧 → 有可见 alpha 且目标不支持则铺白 → thumbnail(只缩不放)
+    Enc->>Enc: 保族编码（JPEG→JPEG、PNG→PNG、WEBP→WEBP、GIF→PNG、AVIF→JPEG）<br/>不传 exif/comment/icc —— EXIF 与 GPS 在这一步消失
+    P->>Sn: mime_for_format → 在 rewrite 内完成<br/>落库的 mime 只来自这一层
+    P->>L: ext_for_mime(mime)
+    alt mime 无扩展名映射
+        L-->>P: None（说明 sniff 与 layout 漂移了）
+        P-->>API: UnsupportedImageError
+        API-->>FE: 415
+    end
+    P-->>API: (payload, mime, ext, sha256, 宽, 高)  ← **这一步不写盘**
+
+    API->>API: ⑦ 拿到 sha256 —— 对**最终落盘的字节**算的指纹，不重算
+
+    API->>AS: ⑧ find_image_by_sha256(conn, sha256)
+    AS->>AS: join items，role='image' 且 kind='image'<br/>且 deleted_at is null（软删的不算命中）
+    alt 命中一条活着的图片条目
+        AS-->>API: item_id=37
+        API-->>FE: 200 {"id":37, ..., "duplicate":true}<br/>（不写盘、不插行）
+        Note over API,FS: 幂等的全部代价就是这一次索引查找
+    end
+
+    API->>US: ⑨ reserve_ids(conn) → (item_id, attachment_id)
+    Note over US: nextval 取号不插行。<br/>这是「先写盘、后插行」的前提
+    US-->>API: (41, 88)
+
+    API->>L: ⑩ storage_key(41, sha256, 'png')
+    L-->>API: "ab/cdef…0123.png"
+
+    API->>P: ⑪ write_bytes(media_root, key, payload)
+    P->>FS: 写 .incoming/<uuid>.part → os.replace 到正式路径
+    alt OSError（磁盘满 / 只读 / 权限）
+        P-->>API: OSError
+        API-->>FE: 507
+        Note over FS: `.incoming/` 残留由启动时的<br/>clean_incoming 回收
+    end
+
+    API->>US: ⑫ insert_uploaded_image(item_id=41, attachment_id=88, key, mime, …)
+    US->>US: 一条 WITH 语句：new_item + new_att + queued(index)
+    Note over US: items.primary_media 在插入时就写成 88（裸 bigint 无外键）；<br/>attachments.item_id 的 FK 由 RI 触发器在语句末尾用新快照校验，<br/>能看到同语句插入的 items 行
+    alt 语句失败（如 FK 时序与预期不符）
+        US-->>API: DatabaseError
+        API-->>FE: 500「保存失败，请重试」
+        Note over FS: 库里零行，磁盘上留一个孤儿文件（不可见，R9 清理）<br/>**不会**出现「未命名」空卡片
+    end
+    US-->>API: (41, 88)
+
+    API-->>FE: 201 {"id":41,"kind":"image","primaryMedia":88,<br/>"mediaKey":"ab/cdef….png","duplicate":false}
+
+    FE->>FE: 提示「已存好」→ location.reload()
+
+    Note over FE,FS: ── 后台（worker 侧，本轮不改一行）──
+    Note over MW,FS: jobs 里只有一条 step='index'：
+    Note over MW,FS: 不入队 fetch（会写 props.fetchError 把正常图片标成处理失败）
+    Note over MW,FS: 不入队 summarize（AI 未配置时它会 defer 30 分钟，图片永久「待处理」）
+    Note over MW,FS: 不入队 ocr（不在 SUPPORTED_STEPS，领到会 mark_failed）
+    Note over MW,FS: index 完成后卡片显示「已完成」，且 /api/search?kind=image 能筛到
+
+    Note over FE,FS: ── 一次粘贴多张：串行，一张一个请求 ──
+    Note over FE: 逐张 await uploadOne(file)；<br/>失败只影响那一张，不中断其余
