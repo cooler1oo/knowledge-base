@@ -47,8 +47,9 @@ ARTICLE_HTML = """<!DOCTYPE html>
 <nav><a href="/">首页</a><a href="/about">关于</a><a href="/login">登录</a></nav>
 <div class="ad">广告位招租</div>
 <article><h1>真库验收用的文章</h1>
-<p>这一段是正文的第一段，用来验证抽取结果真的落进了 items.content_text 而不是只出现在日志里。再补一些字数让正文长度超过阈值。</p>
-<p>第二段继续说明：导航、广告、页脚都不该出现在抽取结果里，而下面的表格数据必须保留，因为表格里的数字就是正文本身。</p>
+<p>这一段是正文的第一段，用来验证抽取结果真的落进了 items.content_text 而不是只出现在日志里。再补一些字数让正文长度超过阈值。文章正文长度必须超过 MIN_ARTICLE_CHARS（200 字符）才会被判为抽取成功，否则走的是「正文过短，降级为 link」那条路——而两条路的断言完全不同，所以这堆铺垫文字是必要的，不是凑数。</p>
+<p>第二段继续说明：导航、广告、页脚都不该出现在抽取结果里，而下面的表格数据必须保留，因为表格里的数字就是正文本身。这一段再补充一些内容，确保抽取出来的正文长度稳稳超过两百个字符，让这条用例测的是「成功抽取」，而不是在无意中测「正文过短降级」。</p>
+<p>第三段：测试数据与实现阈值必须对齐。阈值是 200 字符（kb/extract/article.py::MIN_ARTICLE_CHARS），当测试页面的正文只有一百多字时，用例会因为「正文过短」而失败，但失败信息指向的是 kind 不对——这会让人误以为是类型判定坏了，实际是测试数据不够长。这类「用例数据与实现约定不一致」的错，是最容易误导排障方向的一种，所以在数据里写清为什么。</p>
 <table><tr><th>项目</th><th>数值</th></tr><tr><td>单价</td><td>199</td></tr></table>
 </article>
 <footer>版权所有 · 京ICP备00000000号</footer>
@@ -172,8 +173,16 @@ def test_抓取失败时降级为_link_记录不丢且原因可见(conn):
     assert str(row[1]) == url, "链接丢了"
     assert str(row[2]).strip(), "标题不该被清空"
 
-    job = conn.run("select state, error from jobs where id = :j", j=job_id)[0]
-    assert str(job[0]) == "failed"
+    job = conn.run("select state, error, attempts from jobs where id = :j", j=job_id)[0]
+    # **第 1 次失败不是 `failed` 而是 `pending`**（2026-11-29 实测修正）。
+    # `jobs.mark_failed` 的 SQL 是
+    #   `state = case when attempts + 1 >= 3 then 'failed' else 'pending' end`
+    # 即「失败计一次、退避重试，第 3 次才放弃」——这是刻意设计的重试机制
+    # （退避 1 分钟 × 2^attempts，避免上游被打爆或一次抖动饿死任务）。
+    # 本条用例原先断言 `failed`，是把「一次失败」当成了「彻底失败」，
+    # 会与重试机制直接冲突。断言改成：计了一次失败、进了 pending 等待重试。
+    assert str(job[0]) == "pending", f"第 1 次失败应进 pending 等重试，实际 {job[0]}"
+    assert int(job[2]) == 1, f"attempts 应计为 1，实际 {job[2]}"
     assert "404" in str(job[1] or ""), f"失败原因没写清：{job[1]}"
 
 
