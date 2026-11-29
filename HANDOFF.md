@@ -4,7 +4,7 @@
 > 项目事实看 `AGENTS.md`，进度看 `任务总表-2026-11-28.csv`，设计看 `docs/tech/`。
 > **本文件会随项目推进过时。过时了就改，不要留旧话。**
 
-最后更新：2026-11-29 18:28
+最后更新：2026-11-29 21:10
 
 ---
 
@@ -17,7 +17,7 @@ python -m tools.eng_checks --all           # 交付前自检
 python -m pytest -q                        # 本地全量
 ```
 
-进度：**137 行任务，62 done / 75 todo；P0 完成 28/42。**
+进度：**137 行任务，63 done / 74 todo；P0 完成 28/42。**
 
 ---
 
@@ -86,8 +86,9 @@ ssh ... '/opt/kb-venv/bin/python -m kb.store.migrate --check'  # 再跑一次必
 | L2 入料 | M1-03 图片上传 / 粘贴截图 | ✅ 全完成，真机验过（220 条真库用例 + 22 项端到端） |
 | L2 入料 | M1-04 文件上传（PDF/Word/Excel/压缩包） | ✅ 全完成，真机验过（231 条真库用例 + 37 项端到端；技术方案 T9 已勾掉） |
 | L2 入料 | M2-10 抓取失败原因可见、可重试（含 E-35） | ✅ 全完成，真机验过（255 条真库用例 + 24 项端到端 + 13 项前端渲染） |
-| L2 入料 | **M2-07 动态渲染页用无头浏览器兜底** ← 当前 | 待做 |
-| L2 | M2-08 整页快照存档 / M1-02 分享接收 | 待做 |
+| L2 入料 | M2-07 动态渲染页用无头浏览器兜底 | ✅ 全完成，真机验过（255 条真库 + 10 项渲染探针 + 6 项业务主链） |
+| L2 入料 | **M2-08 整页快照存档（压缩 HTML）** ← 当前 | 待做 |
+| L2 | M1-02 分享接收（P0，需 APK） | 待做 |
 | L3 | M9-02 会话 / M9-03 限流 / M9-05 队列状态 / M3-05 OCR | 待做（M3-05 卡模型） |
 | L4 | M4-05 导出 / M5-* 筛子标签 / M6-* 检索增强 / 前端 / E-34 设置页 | 待做 |
 
@@ -142,6 +143,8 @@ ssh ... '/opt/kb-venv/bin/python -m kb.store.migrate --check'  # 再跑一次必
 | 上传传输形态 | `kb/api/upload.py`（原始 body + `?filename`） | 改回 multipart 要先解决 `python-multipart` 未装未声明（见 §3 环境坑），并重做 413 的判据（框架会把超限变成 400 + 英文文案） |
 | 上传的写入顺序 | `kb/store/uploads.py`：`nextval` 预留 id → 写盘 → 一条语句写三表 | 顺序反了就会留下「用户看得见的空卡片」。设计 §3.5.1 有四条路线对照，别用 `soft_delete` + `purge` 兜底 |
 | **上传按字节判族** | `kb/media/filetype.head_family` | 改成按 `Content-Type` 或前端 `accept` 判族，拖拽入口下必然误判（accept 对 drop 不生效），用户会看到「我的 PDF 格式不支持」这句错话 |
+| **无头渲染是兜底，不是主路径** | `kb/extract/article.py` 的 `_render_fallback` | 只在 `length < MIN_ARTICLE_CHARS` 且 HTML 含 `<script` 时才 fork。把它改成主路径会让每一条内容都等 6–10 秒，而极简静态页还会超时。「不能对所有失败都试」由控制流保证（404/超时/超体积在这一行之前就 return 了） |
+| **绝不读 Chromium 的 stderr 拼 error** | `kb/extract/headless.py` 的 `Popen(stderr=DEVNULL)` | 它的 stderr 含 `Timeout`/`SSL`/`Failed`，拼进 `error=` 会让 `kb/failure.py` 的 `_NET_WORDS` 把「本地浏览器崩了」判成 `net`（网络问题）——用户会一直点重试 |
 | **抓取失败文案表放 Python 不放 JS** | `kb/api/pages.py` 的 `FETCH_FAILURES` | 放 JS 里就拿不到「九句互不相同、都是中文、不含状态码」的逐条断言；而上游失败串里含 URL、英文类名与多行堆栈，一旦被回显到页面就是排版事故 |
 | **原始失败串永不进 HTML** | `kb/failure.classify` + `pages._item_row` | 页面只出现九句人话之一。想「把原始串也显示出来方便排障」时请用 `/api/items/{id}` 的 `jobs[].error`，那是给排障看的 JSON，不是给用户看的页面 |
 | **文件族只读 zip 中央目录、绝不解压** | `kb/media/filetype._zip_mime` | `read()`/`open()`/`extract()`/`extractall()` 一次都不许调。zip 炸弹（42 KB → 4.5 PB）的唯一防线就是这条，`tests/test_media_filetype.py` 的 monkeypatch 用例钉着它 |
@@ -163,6 +166,9 @@ ssh ... '/opt/kb-venv/bin/python -m kb.store.migrate --check'  # 再跑一次必
 | **摘要/标签/索引失败仍只有红徽标** | 那三类失败不给原因、不给重试按钮（本轮只做抓取失败，否则「抓取失败」会被污染成「所有失败」）；重试入口登记在 AI-16 | AI 轮次（AI-16） |
 | **失败原因只存最后一次，没有历史** | 用户重试两次后，界面上的原因句只反映最后一次。`props.fetchError` 与 `jobs.error` 都是覆盖写 | 要历史得新表或 props 数组，属 P2（M2-10-14） |
 | **composer 兜底文案会显示 HTTP 状态码** | 「存链接/文字」失败时是 `保存失败（HTTP 4xx）`，与 M2-10 定的「不出现状态码」标准冲突，属 M1-01 遗留 | 下次动 composer 时一起改，改要带上 M1-01 的用例 |
+| **极简静态页不做无头渲染** | 不含 `<script` 的页面直接判「正文过短」。实测 `example.com` 这类页面用 `--virtual-time-budget` 会 `rc=124` 超时（等不到 JS 活动就一直挂着） | 这是刻意的，不是缺陷。真需要渲染时手工加开关 |
+| **Chromium 装了但没常驻** | 单次 fork 渲染 5.7–9.7 秒。常驻能省 3–5 秒冷启动，但要付 9 个进程 + 约 400 MB | 默认不常驻。需要批量补抓时 `sv start kb-chromium`（`deploy/supervisor/kb-chromium.conf` 是可选的运维便利，`autostart=false`） |
+| **本机没有 chromium，渲染路径本机永不执行** | 开发机是 Windows，`os.killpg`/`signal.SIGKILL` 都不存在，所以进程组那段走非 POSIX 分支。渲染本身的验证只能在平板上做 | 真机判据见 M2-07 证据列；本机的 56 条用例用假 `Popen` |
 | **`.rar` / `.7z` / `.tar` 存不进来** | 三个 mime 全在 `attachments_mime_allowed` 的 CHECK 外，改约束要 `drop constraint`（与迁移「只 create」冲突）。415 文案会告诉用户「解压成 zip 再传」 | 要做就得先做一次约束迁移，属单独任务 |
 | **前端只有手写 HTML** | 登录页 + 首页（含上传入口，约 400 行），无框架 | E-26 起做前端工程 |
 | **`/media` 是空目录陷阱** | 备份可能备到空目录还报成功 | 已修：媒体路径不硬编码，走 `media_root_from_env()` |
