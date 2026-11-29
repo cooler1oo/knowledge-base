@@ -1,0 +1,84 @@
+sequenceDiagram
+    autonumber
+    participant W as worker<br/>steps.run_fetch
+    participant JS as store/jobs
+    participant IS as store/items
+    participant DB as PG · jobs / items
+    participant PG as api/pages
+    participant F as kb/failure
+    participant FE as 手机浏览器
+
+    Note over W,DB: ── 阶段一：失败是怎么写进库的（本轮一行不改）──
+    W->>IS: apply_extract(ok=False, error="HTTP 404，页面没拿到（已保留链接）")
+    IS->>DB: update items set props = props || {"fetchError": …}
+    W->>JS: mark_failed(job_id, 同一串)
+    JS->>DB: update jobs set attempts+1, state = case when attempts+1 >= 3 …
+    Note over DB: 第 1、2 次 → state='pending'（退避 1/2 分钟）<br/>第 3 次 → state='failed'，attempts=3<br/>**只有 failed 才进得了界面**
+    W->>IS: clear_media_props（上次的封面属于上一版内容）
+
+    Note over PG,FE: ── 阶段二：首页渲染（每次打开首页）──
+    FE->>PG: GET /
+    PG->>IS: list_items(limit=20)
+    IS->>DB: _LIST_SQL（一条语句，含 20 条 × 全部 jobs 行的 lateral 聚合）
+    DB-->>IS: 14 列，第 12/13 列 = fetch_failed / fetch_error
+    Note over DB: 第 12 列 = count(*) filter (step='fetch' and state='failed') > 0<br/>第 13 列 = (array_agg(error order by id desc)<br/>            filter (step='fetch' and state='failed'))[1]<br/>两列都必须在：两种 NULL 只有布尔列分得开
+    IS-->>PG: [ItemSummary(fetch_failed=bool, fetch_error=None | 原始串)]
+    loop 每一条 fetch_failed 为真的
+        PG->>F: classify(item.fetch_error or "")
+        F-->>PG: code（九个之一）
+        PG->>PG: FETCH_FAILURES[code] → 一句中文
+        alt code in failure.RETRYABLE
+            PG->>PG: 渲染原因句 + 「已经自动试过 N 次」+ [重试]<br/>N 来自 jobs.MAX_ATTEMPTS
+        else 不可重试（gone / no_text / parse / toolarge）
+            PG->>PG: 渲染原因句 + 「这条不用再试了」+ [删掉]
+        end
+    end
+    PG-->>FE: HTML
+    Note over FE: 原始串（URL / Cookie / 状态码 / 类名）**一个字节都没进 HTML**<br/>`kb-alert-banner` 与 `role="alert"` 一次都没用（E-23 判据 9 的 grep 依赖）
+
+    Note over FE,DB: ── 阶段三：点「重试」──
+    FE->>FE: 按钮 disabled = true，文案「重试中…」
+    FE->>DB: POST /api/items/12/retry
+    Note over DB: SessionMiddleware：不在 PUBLIC_PATHS<br/>未登录 → 401（body 都没读）
+    DB->>JS: retry_fetch(conn, 12)
+    JS->>DB: update jobs set state='pending', attempts=0, run_after=now(), error=null<br/>where item_id=12 and step='fetch' and state='failed' returning id
+    alt returning 1 行
+        DB-->>JS: job_id
+        JS-->>FE: 200 {"id":12,"retried":true,"step":"fetch"}
+        FE->>FE: location.reload()
+        Note over FE: 徽标变「待处理」，原因句与次数行消失
+    else returning 0 行 → 两次探针（与 soft_delete 同一手法）
+        JS->>DB: select id from items where id=12 and deleted_at is null
+        alt 没有这条
+            JS-->>FE: 404「没有这条」
+        else 有这条
+            JS->>DB: select state, id from jobs where item_id=12 and step='fetch' order by id desc limit 1
+            alt state ∈ {pending, running}
+                JS-->>FE: 200 {"id":12,"retried":false,"alreadyQueued":true}
+                FE->>FE: location.reload()（用户要的效果已经发生）
+            else state = 'done' 或没有 fetch 任务
+                JS-->>FE: 409「这条没有抓取失败，不用重试」
+                FE->>FE: 行内红字，按钮恢复可用
+            end
+        end
+    end
+
+    Note over W,DB: ── 阶段四：worker 领到刚放回队列的那条 ──
+    W->>JS: claim_one() → 同一条 job（state='pending', attempts=0, run_after<=now()）
+    JS->>DB: state='running'
+    W->>W: 重跑 fetch，attempts 从 0 起再买 3 次
+    alt 抓取成功
+        W->>IS: apply_extract(ok=True) → props - 'fetchError'
+        W->>JS: mark_done + enqueue(summarize)
+        Note over FE: 刷新后徽标变「已完成」，原因句永久消失
+    else 再失败
+        W->>JS: mark_failed → attempts=1 → pending
+        Note over FE: 1/2 分钟后自动再试，用户看到「处理中」；<br/>满 3 次回到「失败」，原因句按新原因重算
+    end
+
+    Note over FE,DB: ── 阶段五：点「删掉」（只出现在不可重试类）──
+    FE->>FE: confirm('删掉这一条？删了可以在回收站找回来')
+    FE->>DB: DELETE /api/items/12（既有端点，后端零改动）
+    DB->>IS: soft_delete → deleted_at=now() + enqueue(index)
+    IS-->>FE: 200 {"id":12,"deletedAt":"…","purgeAt":"…"}
+    FE->>FE: location.reload() → 列表少一条（_LIST_SQL 过滤 deleted_at is null）

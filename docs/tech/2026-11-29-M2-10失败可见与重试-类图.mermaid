@@ -1,0 +1,129 @@
+classDiagram
+    direction LR
+
+    %% ── 分类器：纯函数层，零依赖，不 import kb.store / kb.extract / kb.worker ──
+    class failure {
+        <<module·kb/failure.py·纯函数>>
+        +CODES tuple
+        +RETRYABLE frozenset
+        +classify(raw) str
+        -_http_code(raw) int
+        -_code_to_name(status) str
+        -_hit_any(raw, words) bool
+        -_DISK_WORDS tuple
+        -_NET_WORDS tuple
+        -_NO_TEXT_WORDS tuple
+        -_PARSE_WORDS tuple
+        -_DENIED_WORDS tuple
+        -_TOOLARGE_WORDS tuple
+        -_PARSEHUB_CLASSES tuple
+        九个代号：net / gone / denied / busy /
+        no_text / parse / toolarge / disk / other
+        判定顺序写在 classify 的函数体里，不靠表顺序
+    }
+
+    %% ── 文案表：与 UPLOAD_ERRORS 同文件同构，只管「给人看的话」 ──
+    class pages {
+        <<module·kb/api/pages.py>>
+        +UPLOAD_ERRORS dict
+        +FETCH_FAILURES dict
+        +FETCH_NO_RETRY_HINT str
+        +home_page(username, health, recent) str
+        +alert_banner(health) str
+        +_item_row(item) str
+        -_failure_block(item) str
+        -_STATUS_LABELS dict
+        -_KIND_FALLBACK dict
+    }
+
+    %% ── 存储层：唯一允许出现写库 SQL 的地方 ────────────────────────
+    class ItemSummary {
+        <<frozen dataclass·kb/store/items.py>>
+        +int id
+        +str kind
+        +str url
+        +str title
+        +str source_domain
+        +datetime saved_at
+        +str status
+        +str read_status
+        +str summary
+        +bool fetch_failed
+        +str fetch_error
+        fetch_failed：新增，默认 False；
+        判据用它，不用 fetch_error 是否非空
+        fetch_error：新增，默认 None；原始串，
+        只许喂 classify()，不进 HTML / 不进 JSON
+    }
+
+    class items_store {
+        <<module·kb/store/items.py>>
+        +_LIST_SQL str
+        +_summary_from_row(row) ItemSummary
+        +list_items(conn, limit, before_id) list
+        +summaries_by_ids(conn, ids) list
+        +get_item(conn, item_id) ItemDetail
+        +apply_extract(conn, item_id, ok, ..., error) None
+    }
+
+    class RetryStatus {
+        <<str Enum·kb/store/jobs.py>>
+        RETRIED
+        ALREADY_QUEUED
+        NOT_FAILED
+        NOT_FOUND
+        四个结局都是正常业务结果，不抛异常
+    }
+
+    class RetryResult {
+        <<frozen dataclass·kb/store/jobs.py>>
+        +RetryStatus status
+        +int item_id
+        +int job_id
+    }
+
+    class jobs_store {
+        <<module·kb/store/jobs.py>>
+        +MAX_ATTEMPTS int
+        +_RETRY_FETCH_SQL str
+        +retry_fetch(conn, item_id) RetryResult
+        +mark_failed(conn, job_id, error) str
+        +mark_done(conn, job_id) None
+        +claim_one(conn) dict
+    }
+
+    %% ── API 层：解析、判定、状态码映射 ──────────────────────────
+    class items_api {
+        <<module·kb/api/items.py>>
+        +create_or_list(pool) Handler
+        +detail(pool) Handler
+        +edit(pool) Handler
+        +retry(pool) Handler
+        -_retry(request, pool) Response
+        -_error(message, status) JSONResponse
+    }
+
+    class SessionMiddleware {
+        <<既有·kb/api/app.py>>
+        +dispatch(request, call_next) Response
+    }
+
+    %% ── 关系 ──────────────────────────────────────────────────
+    pages ..> failure : classify(raw) → code
+    pages ..> jobs_store : MAX_ATTEMPTS（拼「试过 N 次」）
+    pages ..> ItemSummary : 读 fetch_failed / fetch_error
+
+    items_api ..> jobs_store : retry_fetch()
+    items_api ..> RetryResult : 映射 200 / 409 / 404
+
+    jobs_store ..> RetryResult : 构造
+    jobs_store ..> RetryStatus : 构造
+
+    items_store ..> ItemSummary : 构造
+
+    SessionMiddleware ..> items_api : 未登录先 401
+
+    note for failure "**本模块不认识任何表、不认识抓取层**。<br/>入口一个字符串，出口一个代号。<br/>层规则由 layer_rules.toml 的 import_deny 机器守住：<br/>不许 import kb.store / kb.extract / kb.worker。"
+    note for pages "文案住在这一层，因为它同时负责 html.escape 与 json.dumps。<br/>分类器返回代号、pages 按代号取文案 —— 与 UPLOAD_ERRORS 同构。"
+    note for jobs_store "retry_fetch 是**一条** update … where state='failed' … returning id。<br/>不用 for update（那是 claim_one 那种「先选后改」需要的），<br/>不用事务（store 层没有，这是既有约束）。<br/>0 行命中后才做三条探针（404 / alreadyQueued / 409）。"
+    note for ItemSummary "fetch_error 是**原始串**，只允许在 Python 里被 classify()，<br/>不进 HTML、不进 JSON。列表 JSON 本轮不加这个字段。"
