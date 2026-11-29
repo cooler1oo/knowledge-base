@@ -270,6 +270,26 @@ def main(argv: list[str] | None = None) -> int:
     log.info("worker 启动，idle=%.1fs 心跳=%.0fs", args.idle, HEARTBEAT_SECONDS)
     log.info("媒体目录：%s", media_stage.media_root)
     log.info("检索索引：%s（服务地址 %s）", indexer.index_uid, indexer.client.base_url)
+    # M2-07：让「这台机器到底能不能渲染动态页」变成**一条日志**，而不是一条条
+    # 内容的失败原因。三种输出：路径 / 「关闭（未找到 chromium）」/「关闭（开关=0）」。
+    #
+    # 同时清一次**遗留的 profile 目录**（设计 §3.7 ③）。为什么必须在启动时做：
+    # 孤儿进程持锁会让之后所有渲染 `RENDER_EXIT`，而熔断在 3 次后停用——用户看到
+    # 的是「渲染突然不工作了、重启才好」，真因是「profile 被占」。这一行日志是
+    # 那条故障**唯一的可观测点**。清理失败不阻止 worker 起来。
+    #
+    # `import` 在函数体内（与 `default_extractor` 同一条理由）：没必要在 worker
+    # 启动的 import 阶段就把 `kb.extract` 整棵树拉起来。
+    from kb.extract import headless
+
+    try:
+        cleaned = headless.reap_orphans()
+    except Exception:  # noqa: BLE001 清理遗留目录失败不该阻止 worker 干活
+        log.exception("清理遗留 profile 目录失败（不影响抓取）")
+        cleaned = 0
+    log.info(
+        "无头浏览器兜底：%s；清理遗留 profile 目录 %d 个", headless.describe(), cleaned
+    )
     try:
         run_forever(
             pool,

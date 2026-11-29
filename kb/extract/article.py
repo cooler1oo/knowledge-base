@@ -50,6 +50,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Final, Protocol, TypedDict
 
+from . import headless
 from .normalize import (
     KIND_ARTICLE,
     KIND_LINK,
@@ -437,6 +438,14 @@ class ArticleFetcher:
         text = clip_content(body)
         length = len(text)
         if length < MIN_ARTICLE_CHARS:
+            # M2-07：静态路径只拿到几十字时，先试一次无头浏览器渲染。
+            # 六条判据全在 `_render_fallback` 里；返回 `None` 表示「没法兜底」，
+            # 走下面那句既有的「正文过短」——**那条路径的文案一个字不动**。
+            fallback = self._render_fallback(
+                target, length, raw=response.content, base_url=base_url
+            )
+            if fallback is not None:
+                return fallback
             return _failed(
                 f"正文过短（{length} 字符 < {MIN_ARTICLE_CHARS}），"
                 "可能是验证页或空壳页（已保留链接）"
@@ -460,6 +469,152 @@ class ArticleFetcher:
                 platform=platform,
             ),
         )
+
+    def _render_fallback(
+        self, url: str, static_length: int, *, raw: bytes, base_url: str
+    ) -> ExtractOutcome | None:
+        """静态路径只拿到几十字时，试一次无头浏览器渲染（M2-07）。
+
+        **返回 `None` 表示「没法兜底」**，调用方走既有「正文过短」文案。返回
+        `ExtractOutcome` 时可能是成功，也可能是三条新文案之一。
+
+        ## 六条判据（`kb/extract/headless.py` 只提供第 ④⑤⑥ 条的判定结果）
+
+        | # | 判据 | 这里怎么判 |
+        |---|---|---|
+        | ① | 已走到正文阈值分支 | 由控制流保证——本方法只在那一个分支里被调用 |
+        | ② | 原始 HTML 里真的有脚本 | `b"<script" in raw.lower()`，**在 fork 之前** |
+        | ③ | 开关没关 | `headless.enabled()` |
+        | ④ | 本机有可执行文件 | `headless.binary() is not None` |
+        | ⑤ | 本进程没熔断 | `headless.disabled()` |
+        | ⑥ | 没有另一个渲染在跑 | `headless.acquire(blocking=False)` |
+
+        ## 为什么判据 ② 必须在 fork 之前
+
+        平板实测：极简静态页（`example.com` 这种页面里一个 `<script>` 都没有）用
+        `--virtual-time-budget` 会**超时 rc=124**——它等不到 JS 活动就一直挂着。
+        而「正文太短」与「页面没有 JS」在现实里高度重合（空壳页、纯图页、极简首页
+        都是这样）。不先挡这一道，兜底本身就会变成主要成本：每条 20 秒。
+        """
+        # ② 先挡最容易触发兜底的那一类，零网络成本、零等待
+        if b"<script" not in raw.lower():
+            return None
+        # ③④⑤⑥ 四条，任一为假都不 fork，走既有文案
+        if not _render_enabled():
+            return None
+        if headless.binary() is None:
+            return None
+        if headless.disabled():
+            return None
+        if not headless.acquire(blocking=False):
+            log.debug("另一个渲染正在跑，本条不兜底 url=%s", url)
+            return None
+        try:
+            try:
+                result = headless.render(
+                    url,
+                    # UA 的唯一来源是本模块的 `USER_AGENT`：两条抓取路径必须是同一个
+                    # 身份，否则同一个页面在两条路径下是**不同的 DOM**，而那种差异
+                    # 在日志里与「页面真的没内容」长得一样。
+                    user_agent=USER_AGENT,
+                    max_bytes=MAX_HTML_BYTES,
+                    timeout=headless.RENDER_TOTAL_SEC,
+                )
+            except Exception as exc:  # noqa: BLE001 见下
+                # `render()` 唯一「故意上抛」的异常是 `OSError`（含磁盘满：
+                # `mkstemp` / `open` 写不下时抛 `No space left on device`）。
+                # **不许吞成「渲染失败」**：`disk` 类的文案正是用户该看到的那句
+                # （「平板空间不够了，先清一下回收站」），归到 `other` 会让他去反复
+                # 点重试。这里原样拼进「取 HTML 异常」——这个模板已在登记表里，
+                # 而 `_DISK_WORDS` 的判定排在最前，所以它稳定归 `disk`。
+                #
+                # 捕 `Exception` 而不是只捕 `OSError`：`fetch()` 对外的承诺是
+                # 「永不抛」，而 `render()` 的实现将来可能多出别的异常类型。
+                log.warning("渲染异常 url=%s：%s: %s", url, type(exc).__name__, exc)
+                return _failed(f"取 HTML 异常：{type(exc).__name__}: {exc}")
+        finally:
+            # 与 `acquire()` 成对：漏掉这一行，本进程之后**再也不会兜底**
+            headless.release()
+
+        if not result.ok:
+            return self._render_failure(result, static_length)
+
+        # 渲染成功：用同一套抽取再跑一遍（不另写一套 DOM 文本提取）
+        body, meta = extract_main_text(result.html, url=base_url)
+        text = clip_content(body)
+        rendered_length = len(text)
+        if rendered_length < MIN_ARTICLE_CHARS:
+            return _failed(
+                f"正文过短（{static_length} 字符 < {MIN_ARTICLE_CHARS}），"
+                f"无头浏览器渲染后仍只有 {rendered_length} 字符（已保留链接）"
+            )
+
+        title = clip_title(meta["title"]) or _fallback_title(text)
+        platform = meta["sitename"] or (domain_of(meta["url"] or url) or "")
+        # 这条日志是「兜底到底有没有生效」的唯一证据。没有它，一次白跑的渲染
+        # 与一次真的救回来的渲染在别处长得一样。
+        log.info(
+            "无头浏览器兜底生效 url=%s 静态=%d 字 渲染=%d 字 DOM=%d 字节 耗时=%dms",
+            url,
+            static_length,
+            rendered_length,
+            result.size,
+            result.elapsed_ms,
+        )
+        # 与静态路径**同一套字段**：两条路径的产物必须同构，否则下游（标题兜底、
+        # platform 显示）会在其中一条上悄悄缺一项。
+        return ExtractOutcome(
+            ok=True,
+            route=ROUTE_ARTICLE,
+            kind=KIND_ARTICLE,
+            data=ExtractResult(
+                kind=KIND_ARTICLE,
+                title=title,
+                content_text=text,
+                raw_url=url,
+                platform=platform,
+            ),
+        )
+
+    def _render_failure(
+        self, result: headless.RenderResult, static_length: int
+    ) -> ExtractOutcome | None:
+        """把 `RenderResult` 的失败码翻译成一条 `ExtractOutcome`。
+
+        **`RENDER_UNAVAILABLE` / `RENDER_DISABLED` 返回 `None`**：这两种「本刻
+        不可用」不产生新文案（设计 §5.4）。给它们一句「本机没有可用的无头浏览器」
+        并归 `other`（可重试）会让用户得到一个**永远点不动**的重试按钮——重试一百
+        次 chromium 还是没装。
+
+        `RENDER_TOOLARGE` 单独走 `toolarge`（不可重试：页面就是那么大）；
+        其余三种（超时 / 退出码 / 空输出）合起来走 `other`（可重试：本地浏览器是
+        这台机器上最不稳定的组件，崩一次下一分钟自己好了是这里最常见的形态）。
+        """
+        if result.code in (headless.RENDER_UNAVAILABLE, headless.RENDER_DISABLED):
+            log.debug("渲染不可用（%s），本条走既有降级", result.code)
+            return None
+        if result.code == headless.RENDER_TOOLARGE:
+            return _failed(
+                f"无头浏览器渲染结果 {result.size} 字节超过 {MAX_HTML_BYTES} 上限，"
+                "不抽取（已保留链接）"
+            )
+        # ⚠️ 这句里**不许**出现 `Timeout` / `抓取超时` / `响应为空` / `SSL`
+        # （会被 `_NET_WORDS` 抢走判成 `net`），也**不许**带 `正文过短` 前缀
+        # （会被 `_NO_TEXT_WORDS` 抢走判成 `no_text`，夺走重试按钮）。
+        detail = result.detail or headless.failure_detail(result.code)
+        return _failed(
+            f"页面渲染失败（{detail}），静态路径只拿到 {static_length} 字符（已保留链接）"
+        )
+
+
+def _render_enabled() -> bool:
+    """`KB_HEADLESS_ENABLED` 判据的落点。
+
+    直接转给 `headless.enabled()`，不在本文件再解析一遍环境变量：两份解析是必然
+    漂移的坑（`kb/backup/config.py` 的 `KB_BACKUP_ENABLED` 就是唯一落点）。
+    单独留一个函数是因为设计 §1.1 把它列为判据 ③，用例要能定位到它。
+    """
+    return headless.enabled()
 
 
 def _failed(error: str) -> ExtractOutcome:
