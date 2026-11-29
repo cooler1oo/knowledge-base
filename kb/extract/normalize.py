@@ -28,9 +28,12 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
+
+log = logging.getLogger(__name__)
 
 # 与 `item_kinds` 表登记的预设值对齐（技术方案 §6.2）
 KIND_VIDEO = "video"
@@ -38,6 +41,17 @@ KIND_IMAGE_TEXT = "image_text"
 KIND_ARTICLE = "article"
 KIND_IMAGE = "image"
 KIND_LINK = "link"
+
+#: `content_text` 的字符上限。**必须有一处硬上限**：`items.content_text` 是
+#: `text` 列（无长度约束），而抓取层收的是第三方的字节——一个 20 MB 的
+#: HTML 表格页能抽出上百万字符，直接落库会让列表页与检索索引都被拖慢，
+#: 且 PG 的 `text` 不会替你拒绝。50 万字符约等于 1000 篇普通文章的字数，
+#: 真实文章到不了；超过它只可能是「抽到了整站导航」这类抽取失败。
+MAX_CONTENT_CHARS = 500_000
+
+#: `clip_content` 往回找换行时最多回退多少字符。一个段落的量级（普通中文段落
+#: 一两百字），远了会把正文砍掉一整屏。
+_CLIP_BACKOFF = 2_000
 
 # 有长正文的门槛，来自技术方案 §5.1 的 decide_kind
 ARTICLE_WORD_COUNT = 300
@@ -153,6 +167,37 @@ def _duration_to_seconds(raw_value: object, platform: str) -> int | None:
 
 def _as_str(value: object, default: str = "") -> str:
     return value if isinstance(value, str) else default
+
+
+def clip_content(text: str, limit: int = MAX_CONTENT_CHARS) -> str:
+    """把正文截到 `limit` 字符。超了记一条 warning（**不静默截断**）。
+
+    ## 为什么截断点在抓取层
+
+    `items.content_text` 是 `text`，没有长度约束，而 store 层不该知道「多少字算合理」
+    ——它只管怎么存。抓取层是唯一见过原始字节的地方，「这份正文大得不像文章」
+    这个判断只有这里能下。
+
+    ## 为什么记日志而不是报错
+
+    截断后正文仍可用（前 50 万字），把这条内容判成失败是过度反应。
+    但要留痕：真出现「正文被截断」时，日志里得有它，否则「为什么这篇文章
+    后半段搜不到」只能靠猜。
+
+    ## 为什么切在换行处
+
+    JSONB/文本都不在乎半句话，但人读的时候在乎：`clip_content` 的结果会进
+    沉浸阅读视图。切点往回找最近的换行，最多回退一个段落，找不到就硬切。
+    回退上限 `_CLIP_BACKOFF`：不设上限时一篇没有换行的长文会退到 0。
+    """
+    if len(text) <= limit:
+        return text
+    cut = text.rfind("\n", max(0, limit - _CLIP_BACKOFF), limit)
+    result = text[: cut if cut > 0 else limit]
+    log.warning(
+        "正文过长已截断：原 %d 字符 → %d 字符（上限 %d）", len(text), len(result), limit
+    )
+    return result
 
 
 def _to_media_item(raw: dict[str, Any], role: str, platform: str) -> MediaItem | None:
@@ -286,7 +331,9 @@ def normalize_payload(payload: dict[str, Any]) -> ExtractResult:
     return ExtractResult(
         kind=kind,
         title=title,
-        content_text=content,
+        # 正文在这里收口上限：`items.content_text` 是无约束的 text 列，
+        # 而这里拿到的是第三方字节（见 `MAX_CONTENT_CHARS` 的注释）
+        content_text=clip_content(content),
         raw_url=raw_url,
         platform=platform,
         media=media,
