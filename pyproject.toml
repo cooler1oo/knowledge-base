@@ -40,6 +40,14 @@ dependencies = [
     # 不锁上界：`Image.open` / `save` / `thumbnail` 三个接口在 13 实测可用，
     # 而 `encode.py` 的 Protocol 隔离让升级影响面只有一处。
     "pillow>=13",
+    # 文章类正文抽取（PRD M2-02）。技术方案 §3 复用调研已定：
+    # adbar/trafilatura，Apache-2.0，纯 Python。
+    # **锁 2.4 上界到下个次要版**：2.4.0 是 2026-11-29 在平板 aarch64 实测
+    # 装得上、能抽正文的版本（pip 有 aarch64 预编译 wheel，无需编译）。
+    # 大版本升级要重跑真实公众号/知乎页面上的正文边界测试——正文边界、
+    # 广告剔除、图片懒加载这些「质量」问题只有真实页面能验（技术方案 §4.10）。
+    # lxml 由 Debian 包提供（平板实测 6.1.3），不在此声明。
+    "trafilatura>=2.4,<2.5",
 ]
 
 [project.optional-dependencies]
