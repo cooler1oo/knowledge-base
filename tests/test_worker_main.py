@@ -141,3 +141,32 @@ def test_心跳间隔必须小于_api_的过期阈值():
         f"心跳间隔 {worker_main.HEARTBEAT_SECONDS}s 不小于过期阈值 "
         f"{WORKER_STALE_AFTER.total_seconds()}s，workerOk 会误报 false"
     )
+
+
+def test_默认抓取器要把文章抓取器一起接上(monkeypatch):
+    """M2-02：`router.extract()` 的 article 路线缺省**不联网、直接降级**，
+    所以生产装配必须显式传 `article_fetcher`。
+
+    漏传的后果和 hub 那次一样：worker 每一条公众号/知乎链接都在 `jobs.error`
+    里写「文章抓取器未注入」，用户存文章等于只存了个标题，而单测全绿
+    （只验了 callable，没验参数）。这条钉住「真的传了」。
+    """
+    captured: dict[str, object] = {}
+
+    async def fake_extract(url, **kwargs):  # type: ignore[no-untyped-def]
+        captured["url"] = url
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr(worker_main, "extract", fake_extract)
+
+    extractor = worker_main.default_extractor()
+    import asyncio
+
+    asyncio.run(extractor("https://mp.weixin.qq.com/s/abc"))
+
+    assert captured["url"] == "https://mp.weixin.qq.com/s/abc"
+    assert captured.get("hub") is not None, "hub 没传，视频路线会判「抓取器未注入」"
+    fetcher = captured.get("article_fetcher")
+    assert fetcher is not None, "article_fetcher 没传，文章路线会判「未注入」"
+    assert hasattr(fetcher, "fetch"), "article_fetcher 形状不对，router 只认 fetch()"
