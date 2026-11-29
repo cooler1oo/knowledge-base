@@ -420,12 +420,19 @@ class ArticleFetcher:
             return _failed("响应为空（0 字节），页面没拿到（已保留链接）")
 
         if len(response.content) > MAX_HTML_BYTES:
+            # 正常路径下 `HttpxHtmlGetter._stream` 已经在读的时候拦住了。
+            # 这一条兜的是**注入的 getter**（比如读本地文件的假实现）：
+            # `HtmlGetter` 是 Protocol，本类不能假设对方也做了体积守卫。
             return _failed(
                 f"页面 {len(response.content)} 字节超过 {MAX_HTML_BYTES} 上限，"
                 "不抽取（已保留链接）"
             )
 
-        body, meta = extract_main_text(response.content, url=target)
+        # 正文解析用**重定向之后的地址**：`<base href>` 与相对链接要靠它解析成
+        # 绝对地址，拿到的是短链（`t.cn/xxx`）时 meta 里的 url 就没有意义。
+        # `raw_url` 仍写入参那个：去重用的是用户存进来的链接，不是跳转终点。
+        base_url = response.final_url or target
+        body, meta = extract_main_text(response.content, url=base_url)
         # 与 parsehub 路线同一条上限：超过 50 万字符的正文截断并记日志
         text = clip_content(body)
         length = len(text)
