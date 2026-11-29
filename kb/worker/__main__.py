@@ -140,27 +140,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def default_extractor() -> Any:
-    """生产用的抓取器：把 ParseHub 单例接进 `router.extract`。
+    """生产用的抓取器：把 ParseHub 单例与文章抓取器一起接进 `router.extract`。
 
-    **不能直接返回 `extract`。** `extract(url, *, hub=None)` 在不传 `hub` 时
-    会返回「抓取器未注入，无法抓取」——真机踩过：worker 每一条任务都失败，
-    而单测全绿（因为只验了 callable，没验参数）。
+    **不能直接返回 `extract`。** `extract(url, *, hub=None, article_fetcher=None)`
+    在不传这两个时，视频路线返回「抓取器未注入」、文章路线返回「文章抓取器未注入」
+    ——真机踩过：worker 每一条任务都失败，而单测全绿（因为只验了 callable，
+    没验参数）。
 
-    这里包一层，把 `parsehub_adapter.parse` 作为 hub 传进去。包一层还有个好处：
-    `run_once` 只需要 `Callable[[str], Coroutine]` 这么一个窄契约，
-    不需要知道 hub 的存在。
+    这里包一层，把 `parsehub_adapter.parse` 作为 hub、`ArticleFetcher` 作为
+    `article_fetcher` 传进去。包一层还有个好处：`run_once` 只需要
+    `Callable[[str], Coroutine]` 这么一个窄契约，不需要知道 hub 与 fetcher 的存在。
 
     单例由 `parsehub_adapter` 内部维护——R3 实测：首次冷启 18.49 秒，
     复用单例后 0.83 秒。每条任务新建一个 hub 会把 worker 拖垮。
+
+    ## 文章抓取器为什么在这里造一次而不是每条新建
+
+    `ArticleFetcher` 本身无状态，但它的 `HttpxHtmlGetter` 每次调用会新建并关闭一个
+    `httpx.AsyncClient`（`kb/media/fetch.py` 同口径：一个请求一个客户端）。
+    在闭包里持有的是「配置」，不是连接，所以这里只造一次、所有条目共用。
+    `import` 放在函数体内：`kb.extract.article` 顶层会拉 `trafilatura`
+    （实测 import 0.53 秒），不该在 worker 启动阶段就付这笔钱。
     """
+    from kb.extract.article import make_fetcher
     from kb.extract.parsehub_adapter import parse
 
     class _Hub:
         async def parse(self, url: str) -> object:
             return await parse(url)
 
+    fetcher = make_fetcher()
+
     async def _extractor(url: str) -> Any:
-        return await extract(url, hub=_Hub())
+        return await extract(url, hub=_Hub(), article_fetcher=fetcher)
 
     return _extractor
 

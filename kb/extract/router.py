@@ -56,6 +56,17 @@ class ParseHubLike(Protocol):
     async def parse(self, url: str) -> object: ...
 
 
+class ArticleFetcherLike(Protocol):
+    """文章抓取器只要这一个方法。
+
+    写成 Protocol 而不是 import `kb.extract.article.ArticleFetcher`：
+    `article.py` 要 import 本模块的 `ExtractOutcome`，反过来 import 会成环。
+    协议在这里定义，实现在 `article.py`，两边互不 import。
+    """
+
+    async def fetch(self, url: str) -> ExtractOutcome: ...
+
+
 @dataclass(frozen=True)
 class ExtractOutcome:
     """一次抓取的结果。`ok=False` 时 `kind` 一定是 `link`、`error` 一定有值。"""
@@ -104,12 +115,27 @@ async def extract(
     url: str,
     *,
     hub: ParseHubLike | None = None,
-    article_fetcher: object | None = None,
+    article_fetcher: ArticleFetcherLike | None = None,
 ) -> ExtractOutcome:
     """抓一条 URL。永不抛异常——失败也是返回一个可入库的结果。
 
-    `article_fetcher` 本轮不做（R3 只打通抖音）；传了也没用，走 ParseHub 之外的
-    路线一律返回失败并说明「文章抓取尚未实现」，而不是假装成功。
+    ## 两条路线，同一套降级
+
+    - `parsehub`：视频 / 图文，需要签名链路。`hub` 未注入时返回「抓取器未注入」。
+    - `article`：静态文章页，httpx + trafilatura 抽正文（M2-02）。抓取器由
+      `worker.default_extractor()` 经 `article_fetcher=` 注入。
+
+    **`article_fetcher` 缺省时不自己造一个生产的。** 理由与 `hub` 同一条：
+    本函数被大量用例直接调用，缺省联网会让「跑一遍单测」变成「打几十个真网站」，
+    而超时 30 秒 × N 条会挂住整个测试套件。缺省时返回明确的失败并保留链接
+    ——降级路径本来就该覆盖这种情况（配置漏了不该让条目消失）。
+
+    ## 为什么这里再包一层 `try`
+
+    `ArticleFetcher.fetch()` 自己已经把超时 / 4xx / 正文过短收成 `ok=False`。
+    但 `article_fetcher` 是 Protocol，**任何实现都可能抛**（用例的假实现也会）。
+    `extract()` 对外的承诺是「永不抛」，少这一层，一个抛异常的注入实现会让
+    `worker` 的 `asyncio.run` 直接崩——那正是本模块 docstring 第 1 条要防的。
     """
     route = choose_route(url)
     if route == ROUTE_UNSUPPORTED:
@@ -121,12 +147,7 @@ async def extract(
         )
 
     if route == ROUTE_ARTICLE:
-        return ExtractOutcome(
-            ok=False,
-            route=route,
-            kind="link",
-            error="文章抓取尚未实现（R3 只打通抖音），已保留链接",
-        )
+        return await _extract_article(url, article_fetcher)
 
     if hub is None:
         return ExtractOutcome(
@@ -166,6 +187,39 @@ async def extract(
         )
 
     return ExtractOutcome(ok=True, route=route, kind=data.kind, data=data)
+
+
+async def _extract_article(
+    url: str, fetcher: ArticleFetcherLike | None
+) -> ExtractOutcome:
+    """文章路线的分支。`fetcher` 缺省时降级，**不联网**（见 `extract()` docstring）。
+
+    `import` 在函数体内？不需要：本函数不 import `article`，那个方向由
+    `worker.default_extractor()` 装配。这样 `router` 与 `article` 只在 `article`
+    一侧单向 import，不存在循环。
+    """
+    if fetcher is None:
+        # 降级而不是「就地造一个」：缺省联网会让单测变成打真站，见 extract() docstring
+        return ExtractOutcome(
+            ok=False,
+            route=ROUTE_ARTICLE,
+            kind="link",
+            error="文章抓取器未注入，已保留链接（worker.default_extractor 需要传 article_fetcher）",
+        )
+
+    try:
+        return await fetcher.fetch(url)
+    except Exception as exc:  # noqa: BLE001 契约是「永不抛」，注入的假实现也可能抛
+        # 正常路径下 `ArticleFetcher.fetch()` 自己已经收干净了。这里兜的是
+        # **别人的实现**：`article_fetcher` 是个 Protocol，任何人都能塞一个进来，
+        # 而 `extract()` 对外的承诺是「失败也是一条记录」。少这一层，
+        # 一个抛异常的假实现会让 worker 的 `asyncio.run` 直接崩。
+        return ExtractOutcome(
+            ok=False,
+            route=ROUTE_ARTICLE,
+            kind="link",
+            error=f"{type(exc).__name__}: {exc}",
+        )
 
 
 def _payload_of(raw: object) -> dict[str, object] | None:
