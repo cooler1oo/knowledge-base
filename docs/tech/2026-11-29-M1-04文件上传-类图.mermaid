@@ -1,0 +1,173 @@
+classDiagram
+    direction LR
+
+    %% ── 值对象：全部 frozen ──────────────────────────────────
+    class UploadFamily {
+        <<module·常量表·frozen dataclass>>
+        +str name
+        +str role
+        +str kind
+        +int max_bytes
+        +str noun
+        name: image / file
+        role: image / doc
+        kind: image / file
+        max_bytes: 16 MiB / 64 MiB
+        noun: 文案里的「图片」/「文件」
+    }
+
+    class Spool {
+        <<class·kb/media/persist.py>>
+        +Path path
+        +int size_bytes
+        +str sha256
+        +create(media_root) Spool
+        +write(chunk) None
+        +finish() tuple
+        +place(media_root, key) None
+        +discard() None
+        +__enter__() Spool
+        +__exit__() None
+    }
+
+    %% ── 异常：文件族两类结局，对应两个状态码 ──────────────────
+    class UnsupportedFileError {
+        <<exception>>
+        内容不在白名单（含 ppt/未知）→ 415
+    }
+    class BrokenFileError {
+        <<exception>>
+        zip 魔数在但中央目录读不出 → 400
+    }
+
+    %% ── 媒体层：判定 / 派生 / 写盘。不 import kb.store ─────────
+    class filetype {
+        <<module·kb/media/filetype.py·纯函数>>
+        +FILE_MIMES tuple
+        +head_family(head) str
+        +mime_of_file(path, declared_mime, filename) str
+        -_pdf_mime(path) str
+        -_ole2_mime(head, declared_mime, filename) str
+        -_zip_mime(path) str
+        -_zip_central_dir_size(path) int
+    }
+
+    class sniff {
+        <<module·纯函数>>
+        +sniff_mime(data, header_value) tuple
+        +mime_for_format(pillow_format) str
+        +mime_matches_role(mime, role) bool
+    }
+
+    class layout {
+        <<module·纯函数>>
+        +MIME_EXT Mapping
+        +storage_key(item_id, content_sha256, ext) str
+        +is_valid_key(key) bool
+        +ext_for_mime(mime) str
+        +is_previewable(mime) bool
+    }
+
+    class config {
+        <<module·常量>>
+        +UPLOAD_MAX_BYTES int
+        +UPLOAD_FILE_MAX_BYTES int
+        +UPLOAD_SNIFF_BYTES int
+        +ZIP_MAX_CD_BYTES int
+        +MIN_FREE_BYTES int
+        图片 16 MiB / 文件 64 MiB
+        判族缓冲 64 KiB / 中央目录闸门 4 MiB
+        磁盘闸门 1 GiB（既有）
+    }
+
+    class persist {
+        <<module·编排>>
+        +encode_bytes(data, role, declared_mime, encoder, profile) tuple
+        +write_bytes(media_root, key, data) None
+        +free_bytes(media_root) int
+        +production_encoder() ImageEncoder
+        +Spool
+    }
+
+    %% ── 存储层：唯一允许出现写库 SQL 的地方 ───────────────────
+    class uploads_store {
+        <<module·kb/store/uploads.py>>
+        +reserve_ids(conn) tuple
+        +insert_uploaded_attachment(conn, item_id, attachment_id, storage_key, mime, size_bytes, width, height, sha256, title, kind, role, primary_media, step) None
+    }
+
+    class attachments_store {
+        <<module·kb/store/attachments.py>>
+        +find_by_sha256(conn, sha256, role, kind) int
+        +primary_media_id(conn, item_id) int
+        +mime_for_key(conn, key) str
+        +replace_for_item(conn, item_id, blobs) int
+    }
+
+    class jobs_store {
+        <<module·kb/store/jobs.py>>
+        +enqueue(conn, item_id, step) bool
+    }
+
+    %% ── API 层：只做解析、分派、状态码映射 ────────────────────
+    class upload_api {
+        <<module·kb/api/upload.py>>
+        +upload(pool, media_root, encoder) Handler
+        +clean_filename(raw, keep_ext) str
+        -_declared_length(raw) int
+        -_classify(head) UploadFamily
+        -_receive_image(iterator, head, media_root, ...) tuple
+        -_receive_file(iterator, head, media_root, ...) tuple
+        -_finish(...) Response
+    }
+
+    class media_api {
+        <<module·kb/api/media.py>>
+        +file_response(pool, media_root) Handler
+        -_not_found() Response
+    }
+
+    class SessionMiddleware {
+        <<既有>>
+        +dispatch(request, call_next) Response
+    }
+
+    class pages {
+        <<module·kb/api/pages.py>>
+        +home_page(username, health, recent) str
+        +UPLOAD_ERRORS dict
+        +UPLOAD_ACCEPT str
+        -uploadOne(file, sendName) Promise
+        +_item_row(item) str
+    }
+
+    %% ── 关系 ────────────────────────────────────────────────
+    Spool ..> config : INCOMING_DIR
+    persist *-- Spool : 定义在同一模块
+
+    upload_api ..> filetype : head_family / mime_of_file
+    upload_api ..> persist : encode_bytes / write_bytes / Spool
+    upload_api ..> layout : storage_key / ext_for_mime
+    upload_api ..> sniff : 仅图片族（经 encode_bytes）
+    upload_api ..> uploads_store : reserve_ids / insert_uploaded_attachment
+    upload_api ..> attachments_store : find_by_sha256
+    upload_api ..> UploadFamily : 分派结果
+    upload_api ..> UnsupportedFileError : 415
+    upload_api ..> BrokenFileError : 400
+
+    filetype ..> config : ZIP_MAX_CD_BYTES / UPLOAD_SNIFF_BYTES
+    filetype ..> UnsupportedFileError : 抛
+    filetype ..> BrokenFileError : 抛
+
+    media_api ..> layout : is_valid_key / is_previewable
+    media_api ..> attachments_store : mime_for_key
+
+    uploads_store ..> jobs_store : 同一条 SQL 写 jobs 行
+
+    SessionMiddleware ..> upload_api : 未登录先 401
+    pages ..> upload_api : fetch 原始 body
+
+    note for filetype "**本轮唯一一处让客户端输入参与 mime 判定的地方**：<br/>OLE2（doc/xls 同魔数）由声明 mime → 文件名扩展名二选一，<br/>取值限定在两个 mime 内，不进路径、不进渲染。"
+    note for Spool "流式落 .incoming/ 再原子改名。<br/>没调 place 就 __exit__ 时自动删，<br/>所以 413/415/幂等命中/写库失败四条路都不用手写清理。"
+    note for upload_api "一条路径、两个分支：族由**内容**判（head_family），<br/>不由前端 accept、不由 Content-Type。"
+    note for media_api "本轮唯一改动既有 /api/media 行为的地方：<br/>加 nosniff（全部）+ Content-Disposition（只对不可预览族）。"

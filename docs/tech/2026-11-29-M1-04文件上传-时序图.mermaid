@@ -1,0 +1,112 @@
+sequenceDiagram
+    autonumber
+    participant FE as 首页脚本<br/>pages.py
+    participant MW as SessionMiddleware
+    participant API as api/upload.py
+    participant FT as media/filetype
+    participant P as media/persist<br/>Spool
+    participant L as media/layout
+    participant US as store/uploads
+    participant AS as store/attachments
+    participant FS as media_root 磁盘
+
+    Note over FE,FS: ── 前置：用户拖进一份 12 MiB 的 PDF（浏览器侧）──
+    FE->>FE: drop / picker 拿到 File<br/>file.type 只用来**选文案**，不用来选分支
+    FE->>FE: file.size > 64 MiB ? 直接提示「这个文件太大了」
+
+    FE->>MW: POST /api/items/upload?filename=报告.pdf<br/>Content-Type: application/pdf，body = 原始字节
+    MW->>MW: 不在 PUBLIC_PATHS → 校验 Cookie
+    alt 未登录
+        MW-->>FE: 401 （body 一个字节都没读）
+    end
+    MW->>API: 已登录，进入 handler
+
+    API->>API: ① Content-Length > 64 MiB → 413<br/>（声明 image/* 时按 16 MiB 再判一次，只省流量）
+    API->>API: ② 相 A：攒 ≤64 KiB（UPLOAD_SNIFF_BYTES）<br/>空体 → 400
+    API->>FT: ③ head_family(head)
+    alt 前 8 字节既不是六种文件魔数、也不是五种图片魔数
+        FT-->>API: None
+        API-->>FE: 415「这个文件存不了：只支持图片（…）、PDF、Word、Excel、zip 压缩包」
+        Note over API: 只读了 64 KiB 就停。<br/>一个 60 MiB 的 .exe 不会再传完才被拒
+    end
+    FT-->>API: "image" / "file"
+
+    alt 族 = image（M1-03 的路径，本轮只换了入口）
+        API->>API: ④ 相 B：继续攒进**内存**，累计 >16 MiB → 413
+        API->>P: ⑤ free_bytes(media_root) < 1 GiB → 507
+        API->>P: ⑥ encode_bytes(profile='upload') → rewrite<br/>像素闸门 → 解码 → 剥 EXIF → 保族编码
+        P-->>API: (payload, mime, ext, sha256, 宽, 高)  ← 不写盘
+        Note over API: sha256 对**重编码后**的字节算，<br/>与 M1-03 一个字都不差
+    else 族 = file（本轮新增）
+        API->>P: ④ free_bytes(media_root) < 1 GiB → 507<br/>**闸门在建 spool 之前**——否则 64 MiB 会先写满盘
+        API->>P: ⑤ Spool.create(media_root) → .incoming/<uuid>.part
+        loop 每个 chunk
+            API->>P: spool.write(chunk)（增量 sha256）
+            Note over API: 累计 >64 MiB → spool.discard() + 413
+        end
+        P-->>API: finish() → (size_bytes, sha256)
+        API->>FT: ⑥ mime_of_file(path, declared_mime, filename)
+        FT->>FS: 读前 8 字节（pdf / ole2 / zip 魔数）
+        FT->>FS: zip: 读 EOCD 拿中央目录字节数
+        alt 中央目录 > 4 MiB（ZIP_MAX_CD_BYTES）
+            FT-->>API: UnsupportedFileError
+            API-->>FE: 415（条目太多，不像一份文件）
+        end
+        FT->>FS: zipfile.ZipFile(path).namelist() —— **只读目录，不解压**
+        alt [Content_Types].xml + word/
+            FT-->>API: docx
+        else [Content_Types].xml + xl/
+            FT-->>API: xlsx
+        else 有 PK 魔数但没有 OOXML 标记
+            FT-->>API: application/zip
+        else [Content_Types].xml + ppt/（或其他 OOXML）
+            FT-->>API: UnsupportedFileError → 415
+        else zip 魔数在但中央目录读不出
+            FT-->>API: BrokenFileError → 400「这个文件打不开，重新传一次」
+        end
+        API->>L: ext_for_mime(mime) → pdf / docx / xlsx / zip / doc / xls
+        Note over API: sha256 对**原始字节**算（文件不重编码）
+    end
+
+    API->>API: ⑦ 标题清洗：图片剥扩展名，文件**保留**扩展名
+    API->>AS: ⑧ find_by_sha256(conn, sha256, role='doc', kind='file')
+    AS->>AS: join items，role/kind 双限定 + deleted_at is null
+    alt 命中一条活着的同族条目
+        AS-->>API: item_id=52
+        API-->>FE: 200 {"id":52,"kind":"file","primaryMedia":null,"duplicate":true}
+        Note over API,FS: 命中就一个字节都不落盘；<br/>文件族的 spool 在 __exit__ 里自动删
+    end
+
+    API->>US: ⑨ reserve_ids(conn) → (item_id, attachment_id)
+    US-->>API: (53, 91)
+    API->>L: ⑩ storage_key(53, sha256, 'pdf')
+    L-->>API: "ab/cdef…0123.pdf"
+
+    alt 族 = image
+        API->>P: ⑪ write_bytes(media_root, key, payload)<br/>.incoming/ → os.replace
+    else 族 = file
+        API->>P: ⑪ spool.place(media_root, key) → os.replace<br/>（零拷贝：字节早就在盘上了）
+    end
+    alt OSError
+        P-->>API: OSError
+        API-->>FE: 507「平板空间不够了（剩余 0.8 GB）」
+    end
+
+    API->>US: ⑫ insert_uploaded_attachment（**一条语句写 items + attachments + jobs**）
+    Note over US: kind='file' / role='doc' / primary_media=null<br/>width=height=null / jobs 只入队 index
+    alt 写库失败
+        US-->>API: DatabaseError
+        API-->>FE: 500「保存失败，请重试」
+        Note over FS: 磁盘上留一个孤儿文件（不可见、R9 清理）<br/>而 items 里**不会**出现一条空卡片
+    end
+    US-->>API: 成功
+    API-->>FE: 201 {"id":53,"kind":"file","primaryMedia":null,"mediaKey":"ab/….pdf","duplicate":false}
+    FE->>FE: location.reload() → 列表多一条（副标题「文件」）
+
+    Note over FE,FS: ── 之后：用户点开这条文件 ──
+    FE->>MW: GET /api/media/ab/cdef….pdf
+    MW->>API: 已登录
+    API->>AS: mime_for_key(key) → application/pdf
+    API->>L: is_previewable("application/pdf") → false
+    API-->>FE: 200 + Content-Type: application/pdf<br/>+ Content-Disposition: attachment<br/>+ X-Content-Type-Options: nosniff
+    Note over API: 浏览器**不内联解析**我们存的文件。<br/>这是 Q7 的定案：不可预览族一律 attachment
