@@ -12,7 +12,60 @@ from collections.abc import Sequence
 
 from kb.store.items import ItemSummary
 
+from ..media import config
+
 _ALERT_LEVEL_LABEL = {"crit": "严重", "warn": "警告", "info": "信息"}
+
+#: 前端本地预检的字节上限与 `kb/media/config.UPLOAD_MAX_BYTES` 同值。
+#:
+#: ## 为什么前端也要判一次
+#:
+#: 后端在超限时会立刻回 413 并关闭连接，部分浏览器在这种情况下把「响应读不到」
+#: 表现为**网络错误**而不是 413——文案就丢了，用户看到的是「保存失败」。
+#: 本地预检让 99% 的超限在发请求之前就被拦下，后端 413 是兜底。
+#:
+#: 这个数**从 config 取**而不是在前端再写一遍：两处各写一次必然漂移，
+#: 而漂移后的表现是「前端说要 20 MB 后端只收 16 MB」。
+UPLOAD_MAX_BYTES = config.UPLOAD_MAX_BYTES
+
+#: 上面那个数**给人看的**形式（MB）。`413` 的文案从这里拼，不写死 16：
+#: 文案里出现一个与 `UPLOAD_MAX_BYTES` 无关的数字，是「改了口径忘了改文案」
+#: 的唯一入口，而那种漂移**没有任何东西会报错**（用户看到的是「上限 16 MB」，
+#: 实际只收 8 MB，他会一直压不到能传为止）。
+UPLOAD_MAX_MB = UPLOAD_MAX_BYTES // (1024 * 1024)
+
+#: 上传失败的文案（M1-03）。键是 HTTP 状态码，值是**给人看的一句话**。
+#:
+#: 三条约束，每条都对应一种错误做法：
+#:
+#: 1. **不出现状态码**：用户非技术背景（AGENTS.md §2），「HTTP 413」对他不是
+#:    一句话。文案只说他该做什么。
+#: 2. **放在 Python 里而不是 JS 里**：`tests/test_pages_upload.py` 要逐条断言
+#:    「覆盖了这五个码、每条都是中文、都不含状态码原文」，而 JS 字符串在
+#:    Python 用例里只能靠正则捞。放这里一张 dict 就够，还能被直接 import。
+#: 3. **每条对应一个不同的下一步动作**：413 压缩/换图、415 换格式、
+#:    400 重存一次、507 清回收站、401 重新登录。合并文案等于让用户无从下手。
+#:
+#: 413 的文案含具体数字（「上限 16 MB」），它由 `UPLOAD_MAX_MB` 拼出来：
+#: 只说「文件太大」用户不知道该压到多小。
+UPLOAD_ERRORS: dict[int, str] = {
+    413: f"这张图太大了（上限 {UPLOAD_MAX_MB} MB）",
+    415: "这个格式存不了，只支持 PNG / JPEG / GIF / WebP / AVIF",
+    400: "这张图打不开，可能已经损坏",
+    507: "平板空间不够了，先清一下回收站",
+    401: "登录过期了，正在跳回登录页",
+}
+
+#: 兜底文案。网络错误与未列出的状态码都落到它。
+UPLOAD_ERROR_FALLBACK = "保存失败，请再试一次"
+
+#: 一次粘贴/一次拖拽最多处理几张。超出部分忽略并提示。
+#:
+#: 设计 §10 第 4 条：PRD 未规定这个数，`MAX_IMAGES_PER_ITEM=20` 是「一条内容的
+#: 图片数」上限、与「一次粘几张」不是同一个数，本轮借用 20。**只在前端生效**：
+#: 一个请求一张图，后端不知道「这一批」有几张。
+UPLOAD_MAX_FILES = 20
+
 
 #: 首页红色横幅（E-23 T04）。**无渠道降级方案的唯一可见入口**。
 #:
@@ -89,6 +142,20 @@ _BASE_STYLE = (
   }
   .composer { margin: 0 0 22px; }
   .composer button { margin-top: 10px; }
+  /* 拖拽高亮：不给反馈的话用户不知道「松手会不会生效」 */
+  .composer.dragging {
+    outline: 2px dashed #2f6fed; outline-offset: 6px; border-radius: 10px;
+  }
+  .kb-pick {
+    width: auto; margin-top: 10px; padding: 9px 16px; font-size: 14px;
+    background: #eef1f6; color: #41506b;
+  }
+  /* 本地预览：本轮列表里没有缩略图（M7-01 的卡片网格才有），
+     没有它用户粘完只看到一条「未命名」，无法确认图真进去了 */
+  .kb-preview { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .kb-preview img {
+    height: 64px; width: auto; border-radius: 6px; border: 1px solid #e4e4e7;
+  }
   .item { align-items: center; }
   .item-main { min-width: 0; }
   .item-title {
@@ -215,10 +282,14 @@ def home_page(
 <body><div class="card">
   {banner}
   <h1>你好，{html.escape(username)}</h1>
-  <p class="muted">粘一条链接或一段文字进来，先存下，后台慢慢处理。</p>
+  <p class="muted">粘一条链接、一段文字或一张截图进来，先存下，后台慢慢处理。</p>
   <form class="composer" id="composer">
-    <textarea id="q" rows="2" placeholder="粘贴链接或一段文字，丢进来就行"></textarea>
+    <textarea id="q" rows="2" placeholder="粘贴链接、一段文字，或直接把截图粘进来；也可以拖一张图到这里"></textarea>
     <button id="save" type="submit">存起来</button>
+    <button id="kb-pick" type="button">选图片</button>
+    <input id="kb-file" type="file" accept="image/*" multiple hidden>
+    <div class="muted" style="margin:8px 0 0">支持 PNG / JPEG / GIF / WebP / AVIF；也可以点「选图片」挑一张</div>
+    <div class="kb-preview" id="kb-preview"></div>
     <div class="err" id="ce"></div>
   </form>
   <p class="muted">最近存进来的（{len(recent)} 条）</p>
@@ -261,6 +332,116 @@ def home_page(
     await fetch('/api/auth/logout', {{method: 'POST'}});
     location.replace('/login');
   }});
+
+  // ── 图片上传（M1-03）：粘贴 / 拖拽 / 点选三个入口共用一个 uploadOne ──
+  //
+  // 三个入口的差别只有一个：「怎么拿到 File」。
+  //   粘贴  e.clipboardData.items 里 kind==='file' 且 type 以 image/ 开头的项
+  //   拖拽  e.dataTransfer.files
+  //   点选  input.files
+  const picker = document.getElementById('kb-file');
+  const preview = document.getElementById('kb-preview');
+  const KB_UPLOAD_ERRORS = {json.dumps(UPLOAD_ERRORS, ensure_ascii=False)};
+  const KB_UPLOAD_FALLBACK = {json.dumps(UPLOAD_ERROR_FALLBACK, ensure_ascii=False)};
+  const KB_UPLOAD_MAX_BYTES = {UPLOAD_MAX_BYTES};
+  const KB_UPLOAD_MAX_FILES = {UPLOAD_MAX_FILES};
+
+  function previewOf(file) {{
+    const img = document.createElement('img');
+    img.src = URL.createObjectURL(file);
+    img.alt = '待上传的图片';
+    preview.appendChild(img);
+  }}
+
+  async function uploadOne(file, sendName) {{
+    // 本地预检先拦一道：后端回 413 会立刻关连接，部分浏览器把那一幕报成
+    // 「网络错误」，于是中文文案丢了、用户看到的是「保存失败」。
+    if (file.size > KB_UPLOAD_MAX_BYTES) {{
+      err.textContent = KB_UPLOAD_ERRORS[413]; return false;
+    }}
+    // 只有拖拽与点选传 filename：剪贴板里的 File.name 是 image.png 这类
+    // 占位名，写进标题等于每条都叫同一个名字。
+    const query = (sendName && file.name)
+      ? '?filename=' + encodeURIComponent(file.name) : '';
+    let r;
+    try {{
+      r = await fetch('/api/items/upload' + query, {{
+        method: 'POST',
+        // 头只作提示：落库的 mime 由服务端解码出的格式决定
+        headers: {{'Content-Type': file.type || 'application/octet-stream'}},
+        body: file,
+      }});
+    }} catch (e) {{
+      err.textContent = KB_UPLOAD_FALLBACK; return false;
+    }}
+    if (r.ok) return true;
+    if (r.status === 401) {{
+      err.textContent = KB_UPLOAD_ERRORS[401];
+      location.replace('/login');
+      return false;
+    }}
+    const data = await r.json().catch(() => ({{}}));
+    err.textContent = KB_UPLOAD_ERRORS[r.status]
+      || (data && data.error) || KB_UPLOAD_FALLBACK;
+    return false;
+  }}
+
+  async function uploadAll(files, sendName) {{
+    const all = Array.prototype.slice.call(files || []);
+    if (!all.length) return;
+    const picked = all.slice(0, KB_UPLOAD_MAX_FILES);
+    err.textContent = all.length > KB_UPLOAD_MAX_FILES
+      ? '一次最多 ' + KB_UPLOAD_MAX_FILES + ' 张，已忽略后面的' : '';
+    picked.forEach(previewOf);
+    btn.disabled = true; btn.textContent = '存图…';
+    // 串行逐张发：一个请求只能装一个 blob，而串行 3 张、每张不到 1 秒，
+    // 用户等得住；失败只影响那一张。
+    for (let i = 0; i < picked.length; i += 1) {{
+      const ok = await uploadOne(picked[i], sendName);
+      if (!ok) {{ btn.disabled = false; btn.textContent = '存起来'; return; }}
+    }}
+    location.reload();
+  }}
+
+  function imageFilesFrom(ev) {{
+    const data = ev.clipboardData;
+    const items = (data && data.items) || [];
+    const files = [];
+    for (let i = 0; i < items.length; i += 1) {{
+      const item = items[i];
+      if (item.kind === 'file' && item.type && item.type.indexOf('image/') === 0) {{
+        const file = item.getAsFile();
+        if (file) files.push(file);
+      }}
+    }}
+    return files;
+  }}
+
+  box.addEventListener('paste', (ev) => {{
+    const files = imageFilesFrom(ev);
+    // **只在真的拿到图片文件时才 preventDefault。**
+    // 粘纯文字或链接时一个字都不碰剪贴板的内容（不 getData、不 setData、
+    // 不 clearData），也不 preventDefault——M1-01 的「粘链接/一段文字」行为
+    // 必须原样保留。判断「有没有图」只能读 .items，这是唯一的途径。
+    if (files.length) {{
+      ev.preventDefault();
+      uploadAll(files, false);
+    }}
+  }});
+
+  form.addEventListener('dragover', (ev) => {{
+    ev.preventDefault();
+    form.classList.add('dragging');
+  }});
+  form.addEventListener('dragleave', () => form.classList.remove('dragging'));
+  form.addEventListener('drop', (ev) => {{
+    ev.preventDefault();
+    form.classList.remove('dragging');
+    uploadAll(ev.dataTransfer ? ev.dataTransfer.files : [], true);
+  }});
+
+  document.getElementById('kb-pick').addEventListener('click', () => picker.click());
+  picker.addEventListener('change', () => uploadAll(picker.files, true));
 </script>
 </body></html>"""
 

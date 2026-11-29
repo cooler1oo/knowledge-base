@@ -37,18 +37,21 @@ import shutil
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 
 from . import config, layout, plan, sniff
-from .encode import EncodeError, ImageEncoder, PillowEncoder
+from .encode import EncodeError, ImageEncoder, PillowEncoder, UnsupportedImageError
 from .fetch import Downloader, DownloadError, HttpxDownloader, content_type_of
 from .guard import Resolver, check_url, system_resolver
-from .models import DownloadedBlob, MediaResult, MediaSpec, SkippedMedia, StoredBlob
+from .models import MediaResult, MediaSpec, SkippedMedia, StoredBlob
 
 log = logging.getLogger(__name__)
 
 #: `skipped` 里给人看的原因前缀。汇总成一句 `props.mediaError` 时按这个顺序取前几条。
 _REASON_MAX = 3
+
+#: 两条路径（下载 / 上传）用的那一组数值口径，见 `encode_bytes`。
+Profile = Literal["download", "upload"]
 
 
 @dataclass(frozen=True)
@@ -111,6 +114,21 @@ def production_stage(media_root: Path) -> MediaStage:
     )
 
 
+def production_encoder() -> ImageEncoder:
+    """真实编码器。**api 与 worker 共用的唯一装配点。**
+
+    存在的理由：上传端点只需要编码器，不需要下载器与解析器。让它自己写
+    `PillowEncoder()` 会让「真实实现在哪里装配」出现第二处——而 `production_stage`
+    的 docstring 已经把「唯一出现真实实现的地方」写成了本层的口径。
+    两处装配的代价不是重复两行，是「哪天换编码器只改了一处」，
+    表现是「worker 存的图和上传存的图不一样」。
+
+    与 `production_stage` 同一性质：构造不 import PIL（`PillowEncoder` 的 PIL 在
+    方法体内），所以本函数在干净环境也能调，缺包会落在真正编码那一刻。
+    """
+    return PillowEncoder()
+
+
 def store_media(
     specs: list[MediaSpec],
     *,
@@ -145,7 +163,7 @@ def store_media(
     if not specs:
         return MediaResult(stored=(), skipped=())
 
-    free = _free_bytes(media_root)
+    free = free_bytes(media_root)
     if free is not None and free < config.MIN_FREE_BYTES:
         reason = f"磁盘剩余不足（{free // (1024 * 1024)} MB），未保存图片"
         log.warning("媒体阶段跳过 item=%s：%s", item_id, reason)
@@ -238,6 +256,253 @@ def summarize_skipped(skipped: tuple[SkippedMedia, ...]) -> str:
     return "；".join(parts) + tail
 
 
+# ── 下载与上传共用的落盘口径（M1-03）──────────────────────────
+#
+# 为什么这几个函数在 `persist` 而不是各自一份：
+#
+#   下载路径（worker）：store_media → _one → store_bytes（= encode_bytes + write_bytes）
+#   上传路径（api）    ：api/upload.py → encode_bytes + write_bytes
+#
+# **两条路径共用的是 `encode_bytes`（sniff → role 对齐 → 编码 → 扩展名 → sha256）
+# 与 `write_bytes`（`.incoming/` → `os.replace`），不是 `store_bytes`。**
+# 共用这一段是刻意的：「上传的 mime 规则」与「下载的 mime 规则」各自写一份必然
+# 漂移，而漂移的表现是「有的图能存有的不能」，两边都不报错。
+#
+# 为什么上传端点不走 `store_bytes`：它的最后一步是写盘，而上传的顺序必须是
+# 「编码 → 算 sha256 → **查有没有存过** → 预留 id → 写盘」——查重必须发生在
+# 写盘之前（命中就一个字节都不该落盘）。所以上传端点用拆分形态，在编码与写盘
+# 之间插一次数据库往返。`store_bytes` 因此只剩下载一个调用者（`_one`），
+# 按设计 §8.3「不为没有人调用的东西留实现」，它不再有 `profile` 参数。
+
+
+def _encode_upload(
+    data: bytes, *, encoder: ImageEncoder
+) -> tuple[bytes, str, int, int]:
+    """调 `rewrite`，把注入实现的未预期异常收成 `EncodeError`。
+
+    **不收成 `_Skip`**：`EncodeError` 是媒体层的错误口径（上传端点据此映射
+    400/415），`_Skip` 是 worker 的（一条跳过、其余继续）。同一个失败在两层的
+    收口不同，正是这两个函数存在的原因。
+
+    收成**基类** `EncodeError` 而不是两个子类：未预期异常不是「格式不支持」
+    （415 让用户换图）也不是确定的「这张图坏了」（400 让他重存），把它硬塞进
+    任一个子类都会给出一个可能不准的下一步动作。
+    """
+    try:
+        return encoder.rewrite(
+            data,
+            long_side=config.UPLOAD_LONG_SIDE,
+            max_bytes=config.UPLOAD_TARGET_BYTES,
+            max_pixels=config.UPLOAD_MAX_PIXELS,
+        )
+    except EncodeError:
+        raise
+    except Exception as exc:  # noqa: BLE001 编码器实现抛非预期异常也要有明确收口
+        raise EncodeError(f"图片处理失败（{type(exc).__name__}: {exc}）") from exc
+
+
+def _encode_download(
+    data: bytes, *, encoder: ImageEncoder
+) -> tuple[bytes, int | None, int | None]:
+    """调 `normalize`。与 `_encode_upload` 同构，口径不同（见 `store_bytes`）。"""
+    try:
+        return encoder.normalize(
+            data, long_side=config.LONG_SIDE, max_bytes=config.TARGET_BYTES
+        )
+    except EncodeError:
+        raise
+    except Exception as exc:  # noqa: BLE001 同上
+        raise EncodeError(f"图片处理失败（{type(exc).__name__}: {exc}）") from exc
+
+
+def encode_bytes(
+    data: bytes,
+    *,
+    role: str,
+    declared_mime: str,
+    encoder: ImageEncoder,
+    profile: Profile = "download",
+) -> tuple[bytes, str, str, str, int | None, int | None]:
+    """`bytes` → `(payload, mime, ext, sha256, 宽, 高)`。**不含写盘。**
+
+    `declared_mime` 是声明的那一层（下载时是响应头、上传时是请求头），
+    **只用于早退**：`sniff.sniff_mime` 拿它和字节头魔数一起判「这像不像图」，
+    判不像就抛 `UnsupportedImageError`，省掉一次真正的解码。
+
+    落库的 `mime` 不来自它：
+
+    - `profile="download"`：来自 `sniff` 的判定结果（响应头可采信时用响应头）
+    - `profile="upload"`：来自 **Pillow 解码出的格式**（`encode.rewrite` 返回），
+      请求头与魔数只影响「要不要早退」。客户端撒不出一个 Pillow 能解码成 PNG
+      的 HTML 文件
+
+    ## 异常契约（`_one` 与 `api/upload.py` 都依赖它）
+
+    - `UnsupportedImageError`：格式不支持 / mime 判不出 / 像素超闸门 → API 415
+    - `BrokenImageError`：声称是图但解不开 → API 400
+    - `EncodeError`（基类）：编码器的未预期异常，收口后仍归 400
+    - 本函数**不抛 `OSError`**（它不写盘）；`store_bytes` 会
+    """
+    if profile == "upload":
+        # 上传路径的早退：魔数与请求头都不像图就直接 415，不进解码。
+        # 没有这一步的话，一段 HTML 会走到 rewrite 里被 Pillow 拒，变成 400
+        # 「这张图打不开」——而它的真实原因是「这根本不是图」。
+        if sniff.sniff_mime(data, declared_mime) is None:
+            raise UnsupportedImageError("mime 无法判定")
+        payload, mime, up_width, up_height = _encode_upload(data, encoder=encoder)
+        # role 对齐两条路径都要做。上传的输出族只有五种 `image/*`，所以正常调用
+        # 永远不会不符——但「角色与 mime 不符」这件事的代价是库里出现一条
+        # 「role='video' 却是 PNG」的附件，而那时没有任何一层会报错。
+        if not sniff.mime_matches_role(mime, role):
+            raise UnsupportedImageError(f"mime 与角色不符（{mime} 不能当 {role}）")
+        ext = layout.ext_for_mime(mime)
+        if ext is None:
+            raise UnsupportedImageError(f"不支持的图片格式（{mime}）")
+        return (
+            payload,
+            mime,
+            ext,
+            hashlib.sha256(payload).hexdigest(),
+            up_width,
+            up_height,
+        )
+
+    sniffed = sniff.sniff_mime(data, declared_mime)
+    if sniffed is None:
+        raise UnsupportedImageError("mime 无法判定")
+    mime, _basis = sniffed
+    if not sniff.mime_matches_role(mime, role):
+        raise UnsupportedImageError(f"mime 与角色不符（{mime} 不能当 {role}）")
+    # 扩展名先查再编码：判不出扩展名的格式没必要花一次解码
+    ext = layout.ext_for_mime(mime)
+    if ext is None:
+        raise UnsupportedImageError(f"不支持的图片格式（{mime}）")
+    payload, width, height = _encode_download(data, encoder=encoder)
+    return payload, mime, ext, hashlib.sha256(payload).hexdigest(), width, height
+
+
+def store_bytes(
+    data: bytes,
+    *,
+    role: str,
+    item_id: int,
+    declared_mime: str,
+    media_root: Path,
+    encoder: ImageEncoder,
+    sort_order: int = 0,
+) -> StoredBlob:
+    """已有字节 → 写盘 → `StoredBlob`。**下载路径的一条龙**（`encode_bytes` + 写盘）。
+
+    ## 为什么新开这个函数，而不是改 `store_media` 的签名
+
+    `store_media` 的入口是 `list[MediaSpec]`，**每条 `MediaSpec` 必带 url 且必经
+    downloader**。上传手里直接是字节、没有 url，硬塞进去只有两条路，两条都错：
+
+    | 塞法 | 后果 |
+    |---|---|
+    | 伪造一个 url（`f"upload:{sha}"`） | `SkippedMedia.url` 与日志里会出现一个不存在的地址，排障时最容易被当成「下载失败」 |
+    | 注入一个「什么都不下」的假 downloader | 测试用的假实现进入生产装配，`production_stage()`「唯一出现真实实现的地方」这条口径当场失效 |
+
+    改 `store_media` 的签名同样不可行：它是 worker 的契约，`MediaStage.run` 与
+    `tests/test_media_persist.py` 的一批用例都依赖它。
+
+    ## 为什么没有 `profile` 参数
+
+    `profile` 只在 `encode_bytes` 上（那里确实要区分 `rewrite` / `normalize`）。
+    本函数固定走下载口径：它的唯一调用者是 `_one`，上传端点走
+    `encode_bytes` + `write_bytes` 的拆分形态（因为查重必须插在编码与写盘之间，
+    见模块注释）。**`store_bytes(profile="upload")` 曾经存在过，但没有调用者**
+    ——设计 §8.3 的「不为没有人调用的东西留实现」对这里同样成立。
+
+    之前有 `profile` 时它还带一个副作用：`profile="upload"` 的 `sort_order`
+    从来不是调用点给的（上传的附件永远是 `sort_order=0`），留着就等于开了
+    一个「传了也没人看」的参数。
+
+    异常契约：`UnsupportedImageError` / `BrokenImageError` / `EncodeError`（都是
+    编码类，API 映射 415/400）与 `OSError`（写盘失败）。
+    """
+    payload, mime, ext, digest, width, height = encode_bytes(
+        data,
+        role=role,
+        declared_mime=declared_mime,
+        encoder=encoder,
+        profile="download",
+    )
+    key = layout.storage_key(item_id, digest, ext)
+    if not layout.is_valid_key(key):
+        # 到不了：key 由本层的纯函数算出，格式必然合法。若真发生说明
+        # `layout.storage_key` 与 `layout.KEY_RE` 漂移了，这是编程错误，要抛。
+        raise RuntimeError(f"派生出的 storage_key 不合法：{key}")
+    write_bytes(media_root, key, payload)
+
+    return StoredBlob(
+        role=role,
+        storage_key=key,
+        mime=mime,
+        size_bytes=len(payload),
+        width=width,
+        height=height,
+        duration_sec=None,
+        sha256=digest,
+        sort_order=sort_order,
+    )
+
+
+def write_bytes(media_root: Path, key: str, data: bytes) -> None:
+    """把 `data` 写到 `media_root/key`。已存在则跳过。`.incoming/` → `os.replace`。
+
+    **已存在就跳过写入**：key 由内容哈希派生，同 key 必然同内容，重写一遍只是
+    多一次 IO 与一次改 mtime。这条也让「重跑」在文件层完全幂等。
+
+    写盘用 `open(path, "wb")` 而不是任何外部库：`kb/vision/grab.py` 记录了
+    `cv2.imwrite` 对中文路径返回 `False` 且不抛异常的实测，本项目目录本身就带
+    中文（`C:/Users/.../知识库`）。
+
+    失败抛 `OSError`（磁盘满 / 只读 / 权限）。**与 `_Skip` 的区别是有意的**：
+    worker 要把写盘失败降级成「这条跳过」，所以 `_one` 把它收成 `_Skip`；
+    上传路径必须分辨「写盘失败 → 507」，所以这里原样抛。
+    同一个实现，两种收口。
+
+    `media_root` 与 key 的父目录在这里一并建出来：上传路径没有 `store_media`
+    的 `_ensure_root` 那一步（那是批处理入口的事），而「目录不存在」对上传来说
+    是可恢复的（第一次上传就该把目录建出来），不该变成 500。
+    """
+    final_path = media_root / key
+    if final_path.exists():
+        return
+
+    incoming = media_root / config.INCOMING_DIR
+    temp_path = incoming / f"{uuid.uuid4().hex}.part"
+    try:
+        incoming.mkdir(parents=True, exist_ok=True)
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(temp_path, "wb") as handle:
+            handle.write(data)
+        os.replace(temp_path, final_path)
+    except OSError:
+        # 磁盘满、只读、权限不足。清掉临时文件避免 `.incoming/` 堆积。
+        _unlink_quietly(temp_path)
+        raise
+
+
+def free_bytes(media_root: Path) -> int | None:
+    """取 `media_root` 所在分区的剩余字节。判不出返回 `None`。
+
+    目录不存在就往上找第一个存在的祖先（与 `kb/api/health.disk_free_gb` 同一做法）。
+    全都不存在、或无权限时返回 `None`：**判不出不等于没空间**，此时按「继续尝试」
+    处理——让写盘去撞真实的 `OSError`，错误信息更具体。
+
+    上传路径在**解码之前**调它：解码要占几十 MB 内存，而磁盘满时我们本来就要拒。
+    """
+    target = media_root
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    try:
+        return shutil.disk_usage(target).free
+    except OSError:
+        return None
+
+
 class _Skip(Exception):
     """内部信号：这一条不存，原因在 `reason` 里。
 
@@ -263,9 +528,22 @@ def _one(
 ) -> StoredBlob:
     """处理一条媒体。失败抛 `_Skip`，成功返回 `StoredBlob`。
 
-    六步，顺序固定：URL 校验 → 下载 → mime 判定 → role 对齐 → 压缩 → 写盘。
-    每一步失败都带**具体原因**（`HTTP 403` / `mime 无法判定` / `写盘失败：...`）,
+    四步，顺序固定：**URL 校验 → 下载 → 状态码判定 → `store_bytes`**。
+    前三步失败都带**具体原因**（`HTTP 403` / `重定向不跟随` / `响应体为空`），
     因为这一句会出现在 `props.mediaError` 里给人看。
+
+    ## 第四步为什么交给 `store_bytes`
+
+    「sniff → role 对齐 → 扩展名 → 编码 → sha256 → key → 写盘 → StoredBlob」
+    这一整段与上传路径共用（M1-03）。搬出去之后本函数只剩「拿到字节」这件事，
+    而两条路径的 mime 规则与写盘方式就不会各自漂移。
+
+    两处错误收口仍然是本函数的职责，因为上传端点要的收口不同：
+
+    | 底层抛出 | worker 要的（本函数） | 上传端点要的 |
+    |---|---|---|
+    | `EncodeError` 子类 | 交给 `store_media` 收成 `SkippedMedia` | 415 / 400 |
+    | `OSError`（写盘） | 收成 `_Skip`（这条跳过、其余继续） | 507 |
     """
     target = check_url(spec.url, resolver=resolver)
     if isinstance(target, str):
@@ -287,92 +565,30 @@ def _one(
     if not data:
         raise _Skip("响应体为空")
 
-    sniffed = sniff.sniff_mime(data, content_type_of(headers))
-    if sniffed is None:
-        raise _Skip("mime 无法判定")
-    mime, basis = sniffed
-    if not sniff.mime_matches_role(mime, spec.role):
-        raise _Skip(f"mime 与角色不符（{mime} 不能当 {spec.role}）")
-
-    ext = layout.ext_for_mime(mime)
-    if ext is None:
-        raise _Skip(f"不支持的图片格式（{mime}）")
-
     try:
-        payload, width, height = encoder.normalize(
-            data, long_side=config.LONG_SIDE, max_bytes=config.TARGET_BYTES
+        blob = store_bytes(
+            data,
+            role=spec.role,
+            item_id=item_id,
+            declared_mime=content_type_of(headers),
+            media_root=media_root,
+            encoder=encoder,
+            sort_order=spec.sort_order,
         )
-    except EncodeError:
-        raise
-    except Exception as exc:  # noqa: BLE001 编码器实现抛非预期异常也要收成 skipped
-        raise _Skip(f"图片处理失败（{type(exc).__name__}: {exc}）") from exc
+    except OSError as exc:
+        # 磁盘满/只读是**可预期的运行期结果**：一张图存不下不该让另外 19 张
+        # 一起丢，所以走 skipped 通道，而不是抛到 worker 那里让整条 fetch 失败。
+        raise _Skip(f"写盘失败（{exc}）") from exc
 
-    blob = DownloadedBlob(
-        role=spec.role,
-        url=spec.url,
-        sort_order=spec.sort_order,
-        data=payload,
-        mime=mime,
-        ext=ext,
-    )
-    digest = hashlib.sha256(blob.data).hexdigest()
-    key = layout.storage_key(item_id, digest, blob.ext)
-    if not layout.is_valid_key(key):
-        # 到不了：key 由本层的纯函数算出，格式必然合法。若真发生说明
-        # `layout.storage_key` 与 `layout.KEY_RE` 漂移了，这是编程错误，要抛。
-        raise RuntimeError(f"派生出的 storage_key 不合法：{key}")
-    _write(media_root, key, blob.data)
     log.debug(
-        "媒体落盘 item=%s role=%s key=%s mime=%s（%s）%d 字节",
+        "媒体落盘 item=%s role=%s key=%s mime=%s %d 字节",
         item_id,
         spec.role,
-        key,
-        mime,
-        basis,
-        len(blob.data),
+        blob.storage_key,
+        blob.mime,
+        blob.size_bytes,
     )
-
-    return StoredBlob(
-        role=blob.role,
-        storage_key=key,
-        mime=blob.mime,
-        size_bytes=len(blob.data),
-        width=width,
-        height=height,
-        duration_sec=None,
-        sha256=digest,
-        sort_order=blob.sort_order,
-    )
-
-
-def _write(media_root: Path, key: str, data: bytes) -> None:
-    """写盘。已存在则跳过，否则 `.incoming/` → `os.replace`。
-
-    **已存在就跳过写入**：key 由内容哈希派生，同 key 必然同内容，重写一遍
-    只是多一次 IO 与一次改 mtime。这条也让「重跑 fetch」在文件层完全幂等。
-
-    写盘用 `open(path, "wb")` 而不是任何外部库：`kb/vision/grab.py` 记录了
-    `cv2.imwrite` 对中文路径返回 `False` 且不抛异常的实测，本项目目录本身就带
-    中文（`C:/Users/.../知识库`）。
-
-    失败抛 `_Skip`：磁盘满/只读是**可预期的运行期结果**（一张图存不下不该让
-    另外 19 张一起丢），所以不是编程错误，走 skipped 通道。
-    """
-    final_path = media_root / key
-    if final_path.exists():
-        return
-
-    incoming = media_root / config.INCOMING_DIR
-    temp_path = incoming / f"{uuid.uuid4().hex}.part"
-    try:
-        final_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(temp_path, "wb") as handle:
-            handle.write(data)
-        os.replace(temp_path, final_path)
-    except OSError as exc:
-        # 磁盘满、只读、权限不足。清掉临时文件避免 `.incoming/` 堆积。
-        _unlink_quietly(temp_path)
-        raise _Skip(f"写盘失败（{exc}）") from exc
+    return blob
 
 
 def _unlink_quietly(path: Path) -> None:
@@ -393,22 +609,6 @@ def _ensure_root(media_root: Path) -> None:
         (media_root / config.INCOMING_DIR).mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise RuntimeError(f"媒体目录建不出来（{media_root}）：{exc}") from exc
-
-
-def _free_bytes(media_root: Path) -> int | None:
-    """取 `media_root` 所在分区的剩余字节。目录不存在就往上找第一个存在的祖先
-    （与 `kb/api/health.disk_free_gb` 同一做法）。
-
-    全都不存在、或无权限时返回 `None`：**判不出不等于没空间**，
-    此时按「继续尝试」处理——让下载去撞真实的 OSError，错误信息更具体。
-    """
-    target = media_root
-    while not target.exists() and target != target.parent:
-        target = target.parent
-    try:
-        return shutil.disk_usage(target).free
-    except OSError:
-        return None
 
 
 def clean_incoming(media_root: Path) -> int:
@@ -456,7 +656,14 @@ __all__ = [
     "MAX_IMAGES_PER_ITEM",
     "MediaStage",
     "clean_incoming",
+    # 上传路径（M1-03）用的四个入口。`store_bytes` 是「一条龙」，另外三个
+    # 是它的两半——上传端点需要在「编码」与「写盘」之间插一次查重。
+    "encode_bytes",
+    "free_bytes",
+    "production_encoder",
     "production_stage",
+    "store_bytes",
     "store_media",
     "summarize_skipped",
+    "write_bytes",
 ]

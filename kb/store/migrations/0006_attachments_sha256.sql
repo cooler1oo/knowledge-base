@@ -1,0 +1,21 @@
+-- M1-03 上传幂等：按内容指纹查已有条目。
+--
+-- 原表有 sha256 列但**没有索引**（0001_schema.sql 只有 attachments_item 与
+-- attachments_key_uniq 两条），每次上传都要全表扫 attachments。按 5000 条内容
+-- × 平均 20 个附件估，是 10 万行量级的顺序扫，而每次粘贴只为了回答一个问题：
+-- 「这张图是不是已经存过」。
+--
+-- 单列**普通**索引，不是唯一索引：同一份内容允许出现在不同条目上
+-- （跨条目不做合并，见 M1-03 设计 §5.2 的三条理由：合并只能发生在条目层，
+-- 因为 storage_key 里混了 item_id，两个条目没法共用一个文件）。
+-- 唯一的那条索引是 attachments_key_uniq，它管的是另一件事。
+--
+-- 写放大的代价：每次上传多一条索引维护。单用户每天几条到几十条，可忽略；
+-- 换来的是「每次上传一次索引查找」而不是 10 万行顺序扫。
+--
+-- 三条迁移硬规则（kb/store/migrations/README.md）对照：
+--   1. 无事务控制语句 —— 迁移器 apply_one 已把整份文件包在事务里
+--   2. 只有 create 语句，没有任何删表/清表/删行
+--   3. DDL 带 if not exists —— 版本表丢失时能原地重建
+
+create index if not exists attachments_sha256 on attachments (sha256);

@@ -145,6 +145,19 @@ select count(*) from ins
 
 _MIME_SQL = "select mime from attachments where storage_key = :k"
 
+#: 上传幂等查询（M1-03）。**限定 `role='image'` 与 `i.kind='image'`**，
+#: 并排除已软删的条目——三条理由都在 `find_image_by_sha256` 的 docstring 里。
+_FIND_IMAGE_BY_SHA_SQL = """
+select a.item_id
+  from attachments a
+  join items i on i.id = a.item_id
+ where a.sha256 = :sha and a.role = 'image' and i.kind = 'image'
+   and i.deleted_at is null
+ order by a.id desc
+ limit 1
+"""
+
+
 _STATS_SQL = """
 select role, count(*) as n, coalesce(sum(size_bytes), 0) as total
 from attachments where item_id = :i group by role order by role
@@ -189,6 +202,44 @@ def replace_for_item(
         return 0
     written = rows[0][0]
     return 0 if written is None else int(str(written))
+
+
+def find_image_by_sha256(conn: pg8000.native.Connection, sha256: str) -> int | None:
+    """按内容指纹找一条**活着的**图片条目。找到返回 `items.id`，找不到返回 `None`。
+
+    ## 为什么 `storage_key` 不能干这件事
+
+    `storage_key = sha256(item_id + 内容)`，同一个内容在不同条目上算出不同 key。
+    「这张图是不是存过」只有 `sha256` 列能回答。这也是 M1-03 要补一条
+    `attachments_sha256` 索引的原因（原表有列没索引，每次上传全表扫）。
+
+    ## 为什么要 join `items` 并排除已软删
+
+    软删（M4-03）只 `update items set deleted_at = now()`，`attachments` 行原样
+    保留（回收站恢复要能恢复出完整内容，包括图）。所以命中一条**已删**条目的
+    可能性是常态，不是边界情况。
+
+    它的处理是「**不命中**，存成新条目」：软删的语义是「我不想看到它」，
+    把它当成「已存在」会让一次粘贴变成静默失败——界面回「已存过（id=37）」，
+    可列表里没有 37，它在回收站里、标题是空的，用户认不出是哪张。
+    代价是磁盘上多一份 ≤2 MiB 的字节，与「用户以为图丢了」相比不值一提。
+
+    ## 为什么限定 `role='image'` 与 `i.kind='image'`
+
+    不加这两个条件时，一条视频的封面（`role='cover'`）若与用户上传的图字节相同，
+    查询会返回那条**视频**条目 —— 用户粘一张图，界面回「已存过，id=37」，
+    点进去是一段视频。字节相同不代表语义相同，而幂等的承诺是「同一条内容」。
+
+    ## 为什么 `order by a.id desc limit 1`
+
+    同一份内容可能出现在多条条目上（跨条目不合并，见设计 §5.2 的三条理由）。
+    取最新的那条：用户最可能刚存过它，而「旧的还在」这件事对他没有意义。
+    """
+    rows = conn.run(_FIND_IMAGE_BY_SHA_SQL, sha=sha256)
+    if not rows:
+        return None
+    value: Any = rows[0][0]
+    return None if value is None else int(str(value))
 
 
 def mime_for_key(conn: pg8000.native.Connection, key: str) -> str | None:

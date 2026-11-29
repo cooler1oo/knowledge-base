@@ -28,7 +28,19 @@
 
 from __future__ import annotations
 
-from typing import Final
+from typing import Final, Mapping
+
+#: Pillow 的 `Image.format`（大写，如 `'JPEG'`）→ mime。
+#:
+#: **只登记这五种，与 `layout.MIME_EXT` 一一对应。** 这份表的上传用途见
+#: `mime_for_format` 的 docstring——它是「落库的 mime 从哪里来」的唯一答案。
+_FORMAT_MIME: Final[Mapping[str, str]] = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "GIF": "image/gif",
+    "WEBP": "image/webp",
+    "AVIF": "image/avif",
+}
 
 #: 与 `attachments_mime_allowed` 的 `CHECK` 对齐。图片外的几种本轮不产出，
 #: 但判定表要能说出「这是什么」——否则一张误下到手的 mp4 会被当成「mime 无法判定」，
@@ -173,3 +185,27 @@ def mime_matches_role(mime: str, role: str) -> bool:
     if allowed is None:
         return False
     return any(mime.startswith(prefix) for prefix in allowed)
+
+
+def mime_for_format(pillow_format: str) -> str | None:
+    """Pillow 的 `Image.format`（大写，如 `'JPEG'`）→ mime。未登记返回 `None`。
+
+    ## 为什么需要它
+
+    上传路径的最终 mime **不由请求头决定，也不由魔数决定，而由真正解码出来的
+    格式决定**。客户端可以撒一个假的 `Content-Type`，但撒不出一个 Pillow 能
+    解码成 PNG 的 HTML 文件。所以请求头与魔数只用于**早退**（省一次解码），
+    落库的 mime 只来自这里。
+
+    ## 为什么只登记五种
+
+    与 `layout.MIME_EXT` 一一对应。BMP/TIFF 能解码但不在表里 → 返回 `None`
+    → 端点回 415。**这条约束是刻意的**：`attachments.mime` 的前缀白名单里
+    `image/*` 是照单全收，而扩展名映射没有对应项时 `/api/media` 的
+    `is_valid_key` 会拒绝这个 key——那会变成「存进去了但读不出来」。
+
+    两张表的一致性由 `tests/test_media_sniff_upload.py` 静态钉住：表里的每个
+    值都必须在 `layout.MIME_EXT` 里有扩展名，且键集合与
+    `encode.UPLOAD_OUTPUT_FORMAT` 的键集合相同。
+    """
+    return _FORMAT_MIME.get(pillow_format.strip().upper())

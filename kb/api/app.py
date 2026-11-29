@@ -50,6 +50,7 @@ from . import items as items_api
 from . import media as media_api
 from . import search as search_api
 from . import trash as trash_api
+from . import upload as upload_api
 
 PUBLIC_PATHS = frozenset(
     {"/login", "/api/auth/login", "/api/auth/bootstrap", "/api/health", "/favicon.ico"}
@@ -450,6 +451,21 @@ def create_app(pool: Pool, config: AppConfig | None = None) -> Starlette:
         # 容易误判成数据库没数据（Starlette 1.10.0 实测）。
         # **刻意不加入 PUBLIC_PATHS**：同源 `<img>` 会自动带 Cookie，未登录 401。
         Route("/api/media/{key:path}", media_api.file_response(pool, cfg.media_root)),
+        # 图片上传（M1-03）。**必须排在 `/api/items` 之后、`{item_id:int}` 之前
+        # 都能匹配**——`upload` 不是整数，`{item_id:int}` 的正则 `[0-9]+` 吃不掉它，
+        # 三条同前缀路由不会互相遮蔽（与 `/api/items/{id}/restore` 同一机制）。
+        #
+        # **刻意不加入 `PUBLIC_PATHS`**：加了等于把写入口暴露给未登录请求。
+        # 不在白名单里即自动走 `SessionMiddleware`，未登录 401 JSON——
+        # 这与 `/api/media/{key}` 同一个机制，不需要写任何新代码。
+        #
+        # 编码器从 `media_persist.production_encoder()` 注入，不让 handler 自己
+        # import Pillow：与 `production_stage()` 同一口径，真实实现只装配一处。
+        Route(
+            "/api/items/upload",
+            upload_api.upload(pool, cfg.media_root, media_persist.production_encoder()),
+            methods=["POST"],
+        ),
         Route("/api/auth/bootstrap", api_bootstrap, methods=["POST"]),
         Route("/api/auth/login", api_login, methods=["POST"]),
         Route("/api/auth/logout", api_logout, methods=["POST"]),
