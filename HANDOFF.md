@@ -4,7 +4,7 @@
 > 项目事实看 `AGENTS.md`，进度看 `任务总表-2026-11-28.csv`，设计看 `docs/tech/`。
 > **本文件会随项目推进过时。过时了就改，不要留旧话。**
 
-最后更新：2026-11-29 15:35
+最后更新：2026-11-29 16:55
 
 ---
 
@@ -17,7 +17,7 @@ python -m tools.eng_checks --all           # 交付前自检
 python -m pytest -q                        # 本地全量
 ```
 
-进度：**137 行任务，59 done / 78 todo；P0 完成 27/42。**
+进度：**137 行任务，60 done / 77 todo；P0 完成 27/42。**
 
 ---
 
@@ -84,8 +84,9 @@ ssh ... '/opt/kb-venv/bin/python -m kb.store.migrate --check'  # 再跑一次必
 |---|---|---|
 | L1 数据安全 | E-24 备份 / E-25 恢复演练 / E-23 告警 | ✅ 全完成，真机验过 |
 | L2 入料 | M1-03 图片上传 / 粘贴截图 | ✅ 全完成，真机验过（220 条真库用例 + 22 项端到端） |
-| L2 入料 | **M1-04 文件上传（PDF/Word/Excel/压缩包）** ← 当前 | 待做（技术方案 T9 的 PDF 判据随它交付） |
-| L2 | M2-10 失败可见可重试 / M1-02 分享接收 | 待做 |
+| L2 入料 | M1-04 文件上传（PDF/Word/Excel/压缩包） | ✅ 全完成，真机验过（231 条真库用例 + 37 项端到端；技术方案 T9 已勾掉） |
+| L2 入料 | **M2-10 抓取失败原因可见、可重试** ← 当前 | 待做（与 E-35 同族，两个一起做更省事） |
+| L2 | M2-07 动态渲染页无头浏览器兜底 / M1-02 分享接收 | 待做 |
 | L3 | M9-02 会话 / M9-03 限流 / M9-05 队列状态 / M3-05 OCR | 待做（M3-05 卡模型） |
 | L4 | M4-05 导出 / M5-* 筛子标签 / M6-* 检索增强 / 前端 / E-34 设置页 | 待做 |
 
@@ -105,7 +106,8 @@ ssh ... '/opt/kb-venv/bin/python -m kb.store.migrate --check'  # 再跑一次必
 | **沙箱** | 命令报 `SANDBOX PERMISSION DENIED` | 对需要的命令加 `dangerouslyDisableSandbox: true` 重试 |
 | **Tailscale 状态滞后** | `tailscale status` 显示 offline，但 SSH 能通 | 以 SSH 实际结果为准，别信 status |
 | **`pytest --basetemp`** | 全量跑完收尾时报 `FileNotFoundError` 一大片（实测 205 条 ERROR），看似测试炸了 | 沙箱的删除守卫在 pytest 清理编号临时目录时拦了一下。**别用 `--basetemp`**；全量这样跑：`python -m pytest -q > .pytest-run.log 2>&1; echo EXIT=$?; grep -E "^[0-9]+ passed" .pytest-run.log` |
-| **`python-multipart` 没有** | 本机与平板 `import multipart` 都是 `ModuleNotFoundError`，`pyproject.toml` 也没声明 | 上传因此走**原始 body**（`kb/api/upload.py`），不用 `request.form()`。要用 multipart 就得先在平板装上并写进依赖，否则是「本机绿、真机 500」 |
+| **`python-multipart` 没有** | 项目 `.venv` 与平板 `/opt/kb-venv` 里 `import multipart` 都是 `ModuleNotFoundError`，`pyproject.toml` 也没声明 | 上传因此走**原始 body**（`kb/api/upload.py`），不用 `request.form()`。⚠️ **本机 PATH 上的工具链 python 3.13.12 恰好装了它**，所以「本机能 import」不能当可用性证明——要判只能在 `.venv` 或平板上判 |
+| **两个 python 解释器** | 门禁要求的 `python -m pytest` 跑的是工具链 python 3.13.12（装了 multipart / pypdf / openpyxl），项目 `.venv` 一个都没装 | 「本机能 import X」不等于依赖可用。要让某依赖成为前提，必须写进 `pyproject.toml` 并在平板装。代码里对第三方依赖的判据一律写成**静态 import 白名单断言**（见 `tests/test_api_upload_file.py` 末尾），不写「import 一下试试」 |
 
 ---
 
@@ -138,6 +140,8 @@ ssh ... '/opt/kb-venv/bin/python -m kb.store.migrate --check'  # 再跑一次必
 | 测试留痕 | `tests/conftest.py` → `.pytest_cache/kb-last-green.json` | `--all` 比对内容哈希，内容变了就要重跑 |
 | 上传传输形态 | `kb/api/upload.py`（原始 body + `?filename`） | 改回 multipart 要先解决 `python-multipart` 未装未声明（见 §3 环境坑），并重做 413 的判据（框架会把超限变成 400 + 英文文案） |
 | 上传的写入顺序 | `kb/store/uploads.py`：`nextval` 预留 id → 写盘 → 一条语句写三表 | 顺序反了就会留下「用户看得见的空卡片」。设计 §3.5.1 有四条路线对照，别用 `soft_delete` + `purge` 兜底 |
+| **上传按字节判族** | `kb/media/filetype.head_family` | 改成按 `Content-Type` 或前端 `accept` 判族，拖拽入口下必然误判（accept 对 drop 不生效），用户会看到「我的 PDF 格式不支持」这句错话 |
+| **文件族只读 zip 中央目录、绝不解压** | `kb/media/filetype._zip_mime` | `read()`/`open()`/`extract()`/`extractall()` 一次都不许调。zip 炸弹（42 KB → 4.5 PB）的唯一防线就是这条，`tests/test_media_filetype.py` 的 monkeypatch 用例钉着它 |
 
 ---
 
@@ -150,7 +154,11 @@ ssh ... '/opt/kb-venv/bin/python -m kb.store.migrate --check'  # 再跑一次必
 | **物理删 vs 磁盘孤儿文件** | `purge` 只删行，`media_root` 下文件成孤儿 | 差值 > 1GB 时补 `kb.media.gc`。量化方法在 `scripts/verify_backup.py` 的输出里 |
 | **M3-05 OCR** | 卡在没视觉模型；上传的截图因此**按关键词搜不到**（列表可见、`/api/search?kind=image` 可筛） | 模型配好后按 `docs/tech/2026-11-28-M3-05视觉OCR设计.md` 实现 |
 | **上传的图没有缩略图** | 首页列表行只有标题与状态，看不到图 | M7-01 卡片网格时在 `/api/items` 响应里加 `primaryMedia`/`mediaKey`（本轮刻意不塞进上传那轮） |
-| **前端只有手写 HTML** | 登录页 + 首页（含上传三入口，约 400 行），无框架 | E-26 起做前端工程 |
+| **文件条目没有正文，关键词搜不到** | `kind='file'` 的 `content_text` 为空，只能按文件名（含扩展名）、类型、时间找到。要可搜缺三件事：抽取文本 → 写 `content_text` → 重跑 `index` | 抽文本要新依赖（`pypdf` 等），本轮明确不做且**不记作缺陷**。落点未定 |
+| **下载文件时拿不到原名** | `Content-Disposition` 的 filename 是 `storage_key` 的 basename（32 位 hex），不是「季度报告.pdf」 | M10 详情页之前一直存在。要原名得 join `items` 拼头，属详情页接口变更 |
+| **`sniff._sniff_magic` 把 AVIF 判成 `video/mp4`** | 只在响应头缺失/不可信时才走魔数判定，正常 avif 封面靠响应头就过了；图片族落库的 mime 来自 Pillow，不受影响 | 属下载路径既有行为，改它要重跑 R8 的真机抓取测试。`filetype.head_family` 已按 `ftyp`+`avif` 品牌单独认，不受这条影响 |
+| **`.rar` / `.7z` / `.tar` 存不进来** | 三个 mime 全在 `attachments_mime_allowed` 的 CHECK 外，改约束要 `drop constraint`（与迁移「只 create」冲突）。415 文案会告诉用户「解压成 zip 再传」 | 要做就得先做一次约束迁移，属单独任务 |
+| **前端只有手写 HTML** | 登录页 + 首页（含上传入口，约 400 行），无框架 | E-26 起做前端工程 |
 | **`/media` 是空目录陷阱** | 备份可能备到空目录还报成功 | 已修：媒体路径不硬编码，走 `media_root_from_env()` |
 
 ---
