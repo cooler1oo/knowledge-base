@@ -238,6 +238,48 @@ KNOWN: dict[tuple[str, str], tuple[tuple[tuple[str, ...] | None, str], ...]] = {
     ),
     ("kb/extract/article.py", "取 HTML 异常：{…}: {…}"): (
         (("ConnectTimeout", "连接超时"), "net"),
+        # M2-07：`render()` 故意上抛的 `OSError`（含磁盘满）走同一条模板，
+        # `_DISK_WORDS` 的判定排在一切之前，所以它稳定归 `disk`。
+        (("OSError", "[Errno 28] No space left on device"), "disk"),
+    ),
+    # ── M2-07：无头浏览器兜底的三条 ───────────────────────────
+    # 三条都没有新代号（`tests/test_pages_failure.py:352` 断言
+    # `set(FETCH_FAILURES) == set(CODES)`，加第十个代号等于改需求）。
+    (
+        "kb/extract/article.py",
+        "正文过短（{…} 字符 < {…}），无头浏览器渲染后仍只有 {…} 字符（已保留链接）",
+    ): (
+        # T-a：渲染**成功**了但页面里确实没正文 → `no_text`（不可重试）。
+        # ⚠️ 整句必须保留 `正文过短`（它要的正是 `no_text`），且**不许**含
+        # `验证页`（那句是既有模板的措辞，新句里不再加一个会被将来误收的词）。
+        (("37", "200", "41"), "no_text"),
+        (("199", "200", "199"), "no_text"),
+        (("0", "200", "0"), "no_text"),
+    ),
+    (
+        "kb/extract/article.py",
+        "页面渲染失败（{…}），静态路径只拿到 {…} 字符（已保留链接）",
+    ): (
+        # T-b：本地浏览器崩了 → `other`（可重试）。三种 detail 都要验，因为
+        # 它们各自含不同的「网络味儿」候选词（超时 / 退出码 / 空输出）。
+        # ⚠️ detail 里**不许**出现 `Timeout` / `抓取超时` / `响应为空` /
+        # `ConnectError` / `SSL`（会被 `_NET_WORDS` 抢走判 `net`，见设计 §5.3）。
+        (("渲染超时（20 秒）", "37"), "other"),
+        (("浏览器异常退出（退出码 1）", "37"), "other"),
+        (("浏览器没吐出任何内容", "37"), "other"),
+    ),
+    (
+        "kb/extract/article.py",
+        "无头浏览器渲染结果 {…} 字节超过 {…} 上限，不抽取（已保留链接）",
+    ): (
+        # T-c：渲染结果超体积 → `toolarge`（不可重试）。四种字节形状，与既有的
+        # 「页面 {…} 字节超过 {…} 上限」那条**同口径**：尾 0 / 尾 5 / 恰好等于
+        # 上限 / 远小于上限。少验一种，`_TOOLARGE_WORDS` 被改成带数字的写法
+        # （比如 `"0 字节"` 那种）时会静默漏网。
+        (("9000000", "8388608"), "toolarge"),
+        (("9500000", "8388608"), "toolarge"),
+        (("8388608", "8388608"), "toolarge"),
+        (("2000000", "8388608"), "toolarge"),
     ),
     # ── router.py：6 条 ───────────────────────────────────────
     ("kb/extract/router.py", "不支持的链接（只接受 http/https）：{…}"): (
@@ -295,6 +337,10 @@ OTHER_JUSTIFIED: dict[str, str] = {
     "条目不存在，无法摘要": "摘要步的极窄竞态（查询与写入之间被删），且它落在 summarize 步，不进抓取原因句",
     "索引服务拒绝了请求：{…}": "索引步的编程错误（请求体或索引设置写错），与这一条内容的抓取无关",
     "不支持的链接（只接受 http/https）：{…}": "入口不收这个协议（PRD §3.1 自己登记在 other），换一条 http 链接即可，不是内容问题",
+    "页面渲染失败（{…}），静态路径只拿到 {…} 字符（已保留链接）": (
+        "本地浏览器崩了（超时/异常退出/空输出），不是这条内容的问题也不是网络问题；"
+        "它可重试（浏览器可能只是这一刻崩了），归 net 会撒谎、归 no_text 会夺走重试按钮"
+    ),
 }
 
 #: 变量形式的 `error=`（判据 A′）。键是 `(文件, 源码表达式)`。
@@ -386,11 +432,13 @@ def _cases() -> list[tuple[str, str, tuple[str, ...] | None, str]]:
 # ── 判据 A：双向差集 ─────────────────────────────────────────
 
 
-def test_扫到二十处模板分布在这四个文件() -> None:
+def test_扫到二十四处的模板分布在这四个文件() -> None:
     """先把扫描本身钉住：**扫到几处、来自哪几个文件**。
 
-    设计 §1.2 写的是「实测扫到 20 条模板，分布在 4 个文件」
-    （`article.py` 9、`router.py` 7、`steps.py` 3、`loop.py` 1）。
+    M2-10 落地时是 20 处（`article.py` 9、`router.py` 7、`steps.py` 3、`loop.py` 1）。
+    M2-07 加了 4 处，全部在 `article.py`：三条兜底文案 + 一条渲染 `OSError` 的兜底
+    （`取 HTML 异常：{…}: {…}` 那条模板复用，但**调用点是新的**——扫描器按调用点
+    计数，所以它是 +1）。
 
     这条数字变了有两种可能：真的新增/删除了一处（要同步改 `KNOWN`），或者
     扫描器的识别规则被改坏了（`KNOWN` 表面看还是绿的，但实际少扫了一批调用点）。
@@ -402,22 +450,24 @@ def test_扫到二十处模板分布在这四个文件() -> None:
     by_file: dict[str, int] = {}
     for path, _ in sites:
         by_file[path] = by_file.get(path, 0) + 1
-    assert len(sites) == 20, f"扫到 {len(sites)} 处模板，设计写的是 20：{sorted(sites)}"
+    assert len(sites) == 24, f"扫到 {len(sites)} 处模板，应为 24：{sorted(sites)}"
     assert by_file == {
-        "kb/extract/article.py": 9,
+        "kb/extract/article.py": 13,
         "kb/extract/router.py": 7,
         "kb/worker/loop.py": 1,
         "kb/worker/steps.py": 3,
     }, f"模板的文件分布变了：{by_file}"
 
 
-def test_去重后的模板集合去掉了router的一个重复() -> None:
-    """`router.py` 两个调用点共用 `{…}: {…}`，所以去重后是 19 条。
+def test_去重后的模板集合仍然是二十二条() -> None:
+    """`router.py` 两个调用点共用 `{…}: {…}`，所以去重后比调用点少 2 条。
 
-    这一条把「19 与 20 的差」说清楚，防下一个读者以为扫描器漏了一条。
+    M2-10 是 19/20；M2-07 之后是 22/24——本轮新增的 4 个调用点里，
+    `取 HTML 异常：{…}: {…}` 那条**模板**已存在（渲染的 `OSError` 复用它），
+    所以调用点 +4 而模板只 +3。
     """
-    assert len(scan_templates()) == 19
-    assert len(scan_sites()) == 20
+    assert len(scan_templates()) == 22, f"去重后是 {len(scan_templates())} 条"
+    assert len(scan_sites()) == 24
 
 
 def test_每一条会写进error的模板都被登记() -> None:

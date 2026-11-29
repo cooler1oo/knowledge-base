@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import pytest
 
+from kb.extract import headless
 from kb.extract.article import (
     MIN_ARTICLE_CHARS,
     ArticleFetcher,
@@ -529,3 +530,381 @@ async def test_流式读取正常时把块拼成完整内容():
     assert outcome.ok is True, outcome.error
     assert outcome.data is not None
     assert "合同金额为 199 元" in outcome.data.content_text
+
+
+# ── M2-07：无头浏览器兜底（六条判据 + 三条新文案）─────────────────
+#
+# 这一组全部**不真起浏览器**：假 `headless.render` 直接返回一个 `RenderResult`。
+# 真起浏览器的那几条在 `tests/test_extract_headless_live.py`（`external`，默认不跑）。
+#
+# 判据编号与设计 §12.2 T02 一致，红了能直接对回设计。
+
+
+#: 一个「有脚本但正文靠 JS 注入」的页面：静态抽取只拿到几十字，兜底该被触发。
+#: `VERIFY_PAGE` 是同一个形状，但它不含 `<script>`，会先被判据 ② 挡住。
+DYNAMIC_SHELL = """<html><head><title>动态页</title>
+<script src="/app.js"></script></head>
+<body><div id="root">加载中…</div></body></html>"""
+
+
+def _headless_stub(
+    monkeypatch: pytest.MonkeyPatch,
+    result: headless.RenderResult | None = None,
+    *,
+    code: str = headless.RENDER_TIMEOUT,
+    raises: Exception | None = None,
+) -> list[str]:
+    """把 `article.headless.render` 换成假实现，返回它收到的 URL 列表。
+
+    **`calls` 的长度就是判据 1/2/3/11 的分母**：那四条验的都是「不该 fork」，
+    而「不该 fork」唯一可机器断言的形式就是「`render` 一次都没被调」。
+    """
+    from kb.extract import headless as headless_mod
+
+    calls: list[str] = []
+
+    def fake_render(url: str, **kwargs: object) -> headless.RenderResult:
+        calls.append(url)
+        if raises is not None:
+            raise raises
+        if result is not None:
+            return result
+        return headless.RenderResult(
+            ok=False,
+            code=code,
+            detail=headless_mod.failure_detail(code),
+        )
+
+    monkeypatch.setattr(headless, "render", fake_render)
+    return calls
+
+
+def _allow_headless(
+    monkeypatch: pytest.MonkeyPatch, binary: str | None = "/usr/bin/chromium"
+) -> None:
+    """让判据 ③④⑤⑥ 全部为真：开关开、有二进制、没熔断、能拿锁。
+
+    `binary=None` 造判据 ④ 为假（也就是「这台机器没装 chromium」）。
+    """
+    headless.reset_probe()
+    headless.reset_breaker()
+    headless.release()
+    monkeypatch.delenv(headless._ENABLED_ENV, raising=False)
+    monkeypatch.delenv(headless._BINARY_ENV, raising=False)
+    monkeypatch.setattr(headless, "_probe", lambda: binary)
+    headless.reset_probe()
+
+
+@pytest.fixture(autouse=True)
+def _clean_headless():
+    """每条用例前后清掉渲染模块的三个模块级全局（探针缓存 / 熔断 / 锁）。
+
+    autouse：漏掉会让「连续 3 次」那类判据在只剩 2 次的实现下也过——假绿比红糟。
+    """
+    headless.reset_probe()
+    headless.reset_breaker()
+    headless.release()
+    yield
+    headless.reset_probe()
+    headless.reset_breaker()
+    headless.release()
+
+
+# ── 判据 1：HTML 不含 `<script` 就不渲染 ────────────────────
+
+
+@pytest.mark.asyncio
+async def test_页面没有脚本时不渲染(monkeypatch: pytest.MonkeyPatch):
+    """判据 1。平板实测：极简静态页（`example.com`）用 `--virtual-time-budget`
+    会超时 rc=124——它等不到 JS 活动就一直挂着。而「正文太短」与「页面没有 JS」
+    在现实里高度重合，所以这道判据省下的不是「一点时间」，是**每条 20 秒**。"""
+    _allow_headless(monkeypatch)
+    calls = _headless_stub(monkeypatch)
+    fetcher, _getter = _fetcher(VERIFY_PAGE)  # 无 <script>
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert calls == [], "没有 JS 的页面不该付 20 秒"
+    assert outcome.ok is False
+    assert "正文过短" in outcome.error
+    assert "可能是验证页或空壳页（已保留链接）" in outcome.error
+    assert "无头浏览器" not in outcome.error, "兜底没跑，文案里不该提它"
+
+
+# ── 判据 2：KB_HEADLESS_ENABLED=0 不渲染 ────────────────────
+
+
+@pytest.mark.asyncio
+async def test_开关关掉时不渲染(monkeypatch: pytest.MonkeyPatch):
+    """判据 2。开关存在的意义是「用户能省内存」；它要是失效，用户会以为已经关了
+    而功能照跑（§11.4 说的正是这件事）。"""
+    _allow_headless(monkeypatch)
+    monkeypatch.setenv(headless._ENABLED_ENV, "0")
+    calls = _headless_stub(monkeypatch)
+    fetcher, _getter = _fetcher(DYNAMIC_SHELL)
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert calls == []
+    assert outcome.ok is False
+    assert "正文过短" in outcome.error
+    assert "无头浏览器" not in outcome.error
+
+
+# ── 判据 3：探不到二进制不渲染 ──────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_找不到浏览器时不渲染(monkeypatch: pytest.MonkeyPatch):
+    """判据 3。**不产生新文案**（§5.4）：给一句「本机没有可用的无头浏览器」并归
+    `other`（可重试）会让用户得到一个永远点不动的重试按钮——重试一百次 chromium
+    还是没装。它是部署故障，暴露位置是启动日志，不是每条内容的失败原因。"""
+    _allow_headless(monkeypatch, binary=None)
+    calls = _headless_stub(monkeypatch)
+    fetcher, _getter = _fetcher(DYNAMIC_SHELL)
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert calls == []
+    assert outcome.ok is False
+    assert "正文过短" in outcome.error
+    assert "无头浏览器" not in outcome.error
+
+
+# ── 判据 4：渲染成功且正文 ≥ 200 → 成功 ─────────────────────
+
+
+def _long_page() -> bytes:
+    """一份「渲染之后才有正文」的 DOM：抽出来远超 `MIN_ARTICLE_CHARS`。"""
+    return (
+        "<html><head><title>渲染出来的标题</title>"
+        '<meta property="og:site_name" content="示例站"/></head>'
+        f"<body><article><p>{_ARTICLE_BODY}</p></article></body></html>"
+    ).encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_渲染成功且正文够长时判成功(monkeypatch: pytest.MonkeyPatch):
+    """判据 4。这是本需求唯一真正想要的结果：**同一条内容从失败变成成功**。
+
+    断言 `raw_url == 入参`：去重用的是用户存进来的链接，不是跳转终点。
+    """
+    _allow_headless(monkeypatch)
+    html = _long_page()
+    calls = _headless_stub(
+        monkeypatch,
+        headless.RenderResult(ok=True, html=html, size=len(html), elapsed_ms=6000),
+    )
+    fetcher, _getter = _fetcher(DYNAMIC_SHELL)
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert calls == ["https://example.com/a"]
+    assert outcome.ok is True, outcome.error
+    assert outcome.route == "article"
+    assert outcome.kind == "article"
+    assert outcome.data is not None
+    assert len(outcome.data.content_text) >= MIN_ARTICLE_CHARS
+    assert outcome.data.raw_url == "https://example.com/a"
+    assert outcome.data.title, "标题空了会把库里的标题覆盖掉"
+
+
+# ── 判据 5：渲染成功但正文仍短 → T-a（no_text）─────────────
+
+
+@pytest.mark.asyncio
+async def test_渲染后正文仍短时给无头浏览器文案(monkeypatch: pytest.MonkeyPatch):
+    """判据 5。`error` **逐字**等于 §5.3 的 T-a，且归 `no_text`（不可重试：
+    浏览器真的跑完了，页面里确实没有正文——空壳、纯图、付费墙提示）。"""
+    from kb import failure
+    from kb.extract.article import clip_content
+
+    _allow_headless(monkeypatch)
+    still_short = b"<html><body><div id=root>still empty</div></body></html>"
+    _headless_stub(
+        monkeypatch,
+        headless.RenderResult(ok=True, html=still_short, size=len(still_short)),
+    )
+    fetcher, _getter = _fetcher(DYNAMIC_SHELL)
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert outcome.ok is False
+    assert outcome.kind == "link"
+    # 两个字数都按**真抽取**算，不写死数字：写死会让「trafilatura 换了个版本
+    # 多抽出两个词」变成一条与本次改动无关的红。
+    static_length = len(clip_content(extract_main_text(DYNAMIC_SHELL)[0]))
+    rendered_length = len(clip_content(extract_main_text(still_short)[0]))
+    assert rendered_length < MIN_ARTICLE_CHARS, "造的数据不成立：渲染后已经够长"
+    assert outcome.error == (
+        f"正文过短（{static_length} 字符 < {MIN_ARTICLE_CHARS}），"
+        f"无头浏览器渲染后仍只有 {rendered_length} 字符（已保留链接）"
+    ), f"T-a 的文案不对：{outcome.error!r}"
+    assert failure.classify(outcome.error) == "no_text"
+
+
+# ── 判据 6：RENDER_TIMEOUT → T-b（other）────────────────────
+
+
+@pytest.mark.asyncio
+async def test_渲染超时时给可重试的失败文案(monkeypatch: pytest.MonkeyPatch):
+    """判据 6。`error` 逐字等于 T-b，且归 `other`（**可重试**：本地浏览器是这台
+    机器上最不稳定的组件，崩一次下一分钟自己好了是最常见的形态）。"""
+    from kb import failure
+    from kb.extract.article import clip_content
+
+    _allow_headless(monkeypatch)
+    _headless_stub(
+        monkeypatch,
+        headless.RenderResult(
+            ok=False, code=headless.RENDER_TIMEOUT, detail="渲染超时（20 秒）"
+        ),
+    )
+    fetcher, _getter = _fetcher(DYNAMIC_SHELL)
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    static_length = len(clip_content(extract_main_text(DYNAMIC_SHELL)[0]))
+    assert outcome.ok is False
+    assert outcome.error == (
+        f"页面渲染失败（渲染超时（20 秒）），静态路径只拿到 {static_length} 字符（已保留链接）"
+    ), f"T-b 的文案不对：{outcome.error!r}"
+    assert failure.classify(outcome.error) == "other"
+    assert "other" in failure.RETRYABLE, "渲染失败必须给重试按钮"
+
+
+# ── 判据 7：T-b 的三个 detail 都不许被 net 抢走 ─────────────
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["timeout", "exit", "empty"],
+)
+@pytest.mark.asyncio
+async def test_三种渲染失败都归other(monkeypatch: pytest.MonkeyPatch, code: str):
+    """判据 7。**这条是本轮最容易被「顺手改一下文案」破坏的判据。**
+
+    Chromium 的 stderr 里有 `Timeout` / `SSL` / `ConnectError`。把它们拼进
+    `error=` 会让 `_NET_WORDS` 把「本地浏览器崩了」判成 `net`——用户拿到
+    「网络不通或太慢」，而真实原因是本地浏览器（§3.5 第 1 条）。
+    """
+    from kb import failure
+
+    _allow_headless(monkeypatch)
+    _headless_stub(monkeypatch, headless.RenderResult(ok=False, code=code))
+    fetcher, _getter = _fetcher(DYNAMIC_SHELL)
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert outcome.ok is False
+    assert failure.classify(outcome.error) == "other", (
+        f"{code} 的失败串归到了 {failure.classify(outcome.error)}：{outcome.error!r}"
+    )
+
+
+# ── 判据 8：RENDER_TOOLARGE → toolarge（不可重试）───────────
+
+
+@pytest.mark.asyncio
+async def test_渲染结果超上限时判toolarge(monkeypatch: pytest.MonkeyPatch):
+    """判据 8。页面就是那么大，再渲染三次还是那么大 → 不变量，给「删掉」。"""
+    from kb import failure
+
+    _allow_headless(monkeypatch)
+    _headless_stub(
+        monkeypatch,
+        headless.RenderResult(
+            ok=False, code=headless.RENDER_TOOLARGE, size=9_000_000, detail=""
+        ),
+    )
+    fetcher, _getter = _fetcher(DYNAMIC_SHELL)
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert outcome.ok is False
+    assert outcome.error == (
+        "无头浏览器渲染结果 9000000 字节超过 8388608 上限，不抽取（已保留链接）"
+    ), f"T-c 的文案不对：{outcome.error!r}"
+    assert failure.classify(outcome.error) == "toolarge"
+    assert "toolarge" not in failure.RETRYABLE
+
+
+# ── 判据 9：磁盘满 → disk（OSError 没被吞）──────────────────
+
+
+@pytest.mark.asyncio
+async def test_磁盘满归disk并且文案里带原始短语(monkeypatch: pytest.MonkeyPatch):
+    """判据 9。`render()` 故意上抛 `OSError`，由 `fetch()` 的既有
+    `except Exception` 收成「取 HTML 异常：…」——那句正好含
+    `No space left on device`，`_DISK_WORDS` 认得它。
+
+    在本文件里单独 catch 成「渲染失败」的话，用户会去反复点重试，
+    而不是去清空间（那句文案正是「平板空间不够了，先清一下回收站」）。
+    """
+    from kb import failure
+
+    _allow_headless(monkeypatch)
+    _headless_stub(monkeypatch, raises=OSError(28, "No space left on device"))
+    fetcher, _getter = _fetcher(DYNAMIC_SHELL)
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert outcome.ok is False
+    assert "No space left on device" in outcome.error
+    assert failure.classify(outcome.error) == "disk"
+
+
+# ── 判据 10：既有 9 处 error= 的回归（本轮没动到旧路径）────
+
+
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        (HtmlResponse(status=404), "gone"),
+        (HtmlResponse(status=403), "denied"),
+        (HtmlResponse(error="抓取超时（连接 5s / 读 20s / 总 30s）"), "net"),
+        (
+            HtmlResponse(
+                error="页面超过 8388608 字节上限（已读 9000000），不抽取（已保留链接）"
+            ),
+            "toolarge",
+        ),
+        (HtmlResponse(status=200, content=VERIFY_PAGE.encode()), "no_text"),
+    ],
+    ids=["404", "403", "超时", "超体积", "正文过短"],
+)
+@pytest.mark.asyncio
+async def test_既有失败路径的归类一条没变(response: HtmlResponse, expected: str):
+    """判据 10。**这五条证明本轮没动到既有 9 处 `error=`。**
+
+    它们全部在正文阈值分支**之前** `return`，所以即便兜底接线写错（比如把兜底挪到
+    `fetch()` 开头），这五条也会立刻红——那正是这条用例的价值。
+    """
+    from kb import failure
+
+    getter = FakeGetter({"https://example.com/a": response})
+    fetcher = ArticleFetcher(html_getter=getter)
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert outcome.ok is False
+    assert failure.classify(outcome.error) == expected, (
+        f"归到了 {failure.classify(outcome.error)}，应为 {expected}：{outcome.error!r}"
+    )
+
+
+# ── 判据 11：静态路径成功时一次都不渲染 ─────────────────────
+
+
+@pytest.mark.asyncio
+async def test_正文够长时一次都不渲染(monkeypatch: pytest.MonkeyPatch):
+    """判据 11。兜底只在**失败分支**里，正常路径上不该被调用——一次调用就是
+    5.7–9.7 秒，而这条内容本来一秒就抽好了。"""
+    _allow_headless(monkeypatch)
+    calls = _headless_stub(monkeypatch)
+    fetcher, _getter = _fetcher(PAGE_WITH_CHROME)
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert outcome.ok is True
+    assert calls == [], "静态路径成功了还去渲染，等于每条内容白花 6 秒"
