@@ -17,6 +17,7 @@ import threading
 from datetime import datetime, timezone
 from typing import Any
 
+from kb.backup.config import backup_enabled
 from kb.extract.router import extract
 from kb.store import settings
 from kb.store.config import PgConfig
@@ -225,6 +226,27 @@ def main(argv: list[str] | None = None) -> int:
         target=purge_loop, args=(pool, stop, indexer), daemon=True
     )
     purge_thread.start()
+
+    # E-24：每日 22:30 数据备份。独立线程，理由同上（一次备份要跑 pg_dump 与
+    # restic，几十秒到几分钟，占住主循环会让任务队列停摆）。
+    #
+    # **与 purge 有一处刻意相反**：备份**启动时不无条件跑一次**。理由见
+    # `kb/backup/scheduler.py` 模块注释——备份的「启动就跑」在反复重启时会
+    # 堆出一串内容几乎相同的快照。`backup_loop` 第一个 tick 仍会执行，但那次
+    # 由 `should_run_now` 判断：只在「真的欠一次备份」（超过 26 小时没成功）
+    # 时才动手。
+    #
+    # 缺少 restic 或密码时不阻止 worker 起来：worker 的主要职责是内容入库，
+    # 备份是附加能力。缺依赖的后果由 `backup_loop` 每天记一条 WARNING 暴露。
+    if backup_enabled():
+        from kb.backup import backup_loop as kb_backup_loop
+
+        backup_thread = threading.Thread(
+            target=kb_backup_loop, args=(stop,), daemon=True
+        )
+        backup_thread.start()
+    else:
+        log.warning("备份节拍已按 KB_BACKUP_ENABLED=0 关闭")
 
     def _on_signal(_signum: int, _frame: object) -> None:
         log.info("收到退出信号，等待当前任务收尾")
