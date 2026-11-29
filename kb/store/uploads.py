@@ -78,11 +78,20 @@ _RESERVE_SQL = (
 #:
 #: 图片条目没有来源网址，因此也永远不会触发 `items_url_norm_uniq`
 #: （那条索引是 `where url_norm is not null` 的部分索引）。
+#:
+#: ## `:primary_media` 为什么是参数而不是 `:att_id`
+#:
+#: 图片条目的展示图就是那张 `role='image'` 的附件（`primary_media = att_id`），
+#: 而文件条目**没有展示图**（一份 PDF 不是图）。M1-03 时这里写死 `:att_id`，
+#: M1-04 要传 `None` —— pg8000 的 `None` 会写成 SQL `NULL`。
+#:
+#: 写成附件 id 的后果是「写入时写 att_id、读出时 `primary_media_id()` 查不到它」
+#: ——两处不一致而都不报错（`primary_media_id` 只查 `cover`/`image` 两个 role）。
 _INSERT_SQL = """
 with new_item as (
   insert into items
     (id, kind, url, url_norm, title, source_domain, content_text, primary_media)
-  values (:item_id, :kind, null, null, :title, '', null, :att_id)
+  values (:item_id, :kind, null, null, :title, '', null, :primary_media)
   returning id
 ), new_att as (
   insert into attachments
@@ -117,7 +126,7 @@ def reserve_ids(conn: pg8000.native.Connection) -> tuple[int, int]:
     return int(str(row[0])), int(str(row[1]))
 
 
-def insert_uploaded_image(
+def insert_uploaded_attachment(
     conn: pg8000.native.Connection,
     *,
     item_id: int,
@@ -125,23 +134,45 @@ def insert_uploaded_image(
     storage_key: str,
     mime: str,
     size_bytes: int,
-    width: int,
-    height: int,
+    width: int | None,
+    height: int | None,
     sha256: str,
     title: str,
+    kind: str,
+    role: str,
+    primary_media: int | None,
     step: str,
 ) -> None:
     """一条语句写 `items` + `attachments` + `jobs`。三者要么全在，要么全不在。
 
-    参数全是标量（不 import `kb.media` 的类型）：与 `attachments.replace_for_item`
-    收 `BlobLike` 同一手法——两侧只靠「一行记录的字段」这个朴素契约耦合。
+    与 M1-03 的 `insert_uploaded_image` 是**同一个函数改了名与形参**，
+    不是新写一份：SQL 一个字都没变，变的是原先写死的三个字面量
+    （`kind='image'`、`role='image'`、`primary_media=:att_id`）变成了参数。
 
-    `kind` 固定 `'image'`，`role` 固定 `'image'`：本条路径只收图片（M1-04 的
-    PDF/Office 才需要 `kind='file'` + `role='doc'`，届时加参数，不是现在猜）。
+    | 族 | kind | role | primary_media | width/height |
+    |---|---|---|---|---|
+    | 图片 | `image` | `image` | `attachment_id` | 编码器给的真实尺寸 |
+    | 文件 | `file` | `doc` | `null` | `null` |
+
+    ## 文件族的 `primary_media` 为什么是 null
+
+    `items.primary_media` 的语义是「**这条内容用来做展示图的那张附件**」
+    （`primary_media_id` 的 docstring 写着，并且只查 `cover`/`image`）。
+    一份 PDF 不是展示图。写成附件 id 会让 `primary_media_id()` 查不到它，
+    于是「写入时写 att_id、读出时得到 None」——两处不一致而都不报错。
+
+    ## 为什么 `width/height` 要允许 null
+
+    `attachments.width/height` 本来就可空。传 0 会让「没有尺寸」与
+    「尺寸是 0」两个不同事实变成同一个值，而将来做详情页时 0 会被
+    当成真实尺寸显示成一个 0×0 的图。
 
     `step` 由调用方传 `'index'`：上传只入队 `index`（不做 OCR、不摘要、不抓取），
     理由见 M1-03 设计 §4.4。做成参数而不是写死 `'index'`，是为了让「入队什么」
     这个决定留在调用方——它是业务流程，不是 SQL 细节。
+
+    参数全是标量（不 import `kb.media` 的类型）：与 `attachments.replace_for_item`
+    收 `BlobLike` 同一手法——两侧只靠「一行记录的字段」这个朴素契约耦合。
 
     ## 失败时抛
 
@@ -153,9 +184,9 @@ def insert_uploaded_image(
         _INSERT_SQL,
         item_id=item_id,
         att_id=attachment_id,
-        kind="image",
+        kind=kind,
         title=title,
-        role="image",
+        role=role,
         key=storage_key,
         mime=mime,
         size=size_bytes,
@@ -163,6 +194,7 @@ def insert_uploaded_image(
         h=height,
         sha=sha256,
         step=step,
+        primary_media=primary_media,
     )
     # 完整性自检：这条语句的返回恒为一行，且 `item_id` 必须是我们预留的那个。
     # 空返回或 id 不符说明「预留的编号被别的东西用掉了」或语句被改坏了——

@@ -37,12 +37,27 @@ KEY_RE: Final[re.Pattern[str]] = re.compile(
 #: 为什么不允许调用方自己给扩展名：上游 `ext` 是第三方响应里的字符串，
 #: 实测出现过空串与不可信值。扩展名只由 mime 决定，这条不给例外。
 MIME_EXT: Final[Mapping[str, str]] = {
+    # ── 图片（M1-03，一个字不动）──
     "image/jpeg": "jpg",
     "image/png": "png",
     "image/gif": "gif",
     "image/webp": "webp",
     "image/avif": "avif",
+    # ── 文件（M1-04）──
+    # 六行的共同约束：扩展名必须能被 `KEY_RE` 的 `[a-z0-9]{1,5}` 接受
+    # （pdf/zip/doc/xls 三位、docx/xlsx 四位），且 mime 必须落在
+    # `attachments_mime_allowed` 的 CHECK 内 —— 六行全部通过，
+    # 所以**本轮不需要新迁移**（核对过程见 M1-04 设计 §5.4）。
+    "application/pdf": "pdf",
+    "application/zip": "zip",
+    "application/msword": "doc",
+    "application/vnd.ms-excel": "xls",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
 }
+
+#: 能**内联**打开的 mime 前缀。只有图片算能。见 `is_previewable` 的依据说明。
+_PREVIEWABLE_PREFIX: Final[str] = "image/"
 
 #: 派生 key 用的哈希长度。34 个 hex = 17 字节，其中 2 位当目录、32 位当文件名。
 _KEY_HEX_LEN: Final[int] = 34
@@ -82,3 +97,20 @@ def ext_for_mime(mime: str) -> str | None:
     """
     base = mime.split(";", 1)[0].strip().lower()
     return MIME_EXT.get(base)
+
+
+def is_previewable(mime: str) -> bool:
+    """这个 mime 能不能让浏览器**内联**打开。只有图片算能。
+
+    用途只有一个：`/api/media/{key}` 决定要不要加
+    `Content-Disposition: attachment`。判定写成「图片之外一律不可预览」
+    而不是「列出六个文件 mime」：将来加新文件格式时，漏登记的表现是
+    「新格式默认按附件下载」（安全的那一侧），而不是「默认内联打开」
+    （危险的那一侧）。
+
+    同样剥 `;charset=...`：`mime_for_key` 的返回值今天不带参数，但
+    `Content-Disposition` 判错一侧的代价是「浏览器开始解析我们存的文件」，
+    不该靠「上游一定干净」来保证。
+    """
+    base = mime.split(";", 1)[0].strip().lower()
+    return base.startswith(_PREVIEWABLE_PREFIX)

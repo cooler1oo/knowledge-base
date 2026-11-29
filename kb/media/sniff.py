@@ -90,6 +90,21 @@ _ROLE_PREFIX: Final[dict[str, tuple[str, ...]]] = {
     "image": ("image/",),
     "video": ("video/",),
     "snapshot": ("image/",),
+    # M1-04：文件类附件的角色。四个前缀与 `filetype.FILE_MIMES` 的取值一一对应，
+    # 写成前缀而不是枚举，是因为 `application/vnd.` 覆盖了 doc/xls/docx/xlsx 四个
+    # 具体值，而 `sniff` 这一层不该认识「第 7 个 OOXML 类型」。
+    #
+    # 这一条是**交叉检查**，不是冗余：文件族没有解码器当第二道闸门，所以
+    # 上传端点拿到 `filetype.mime_of_file` 的返回值后再过一遍这里
+    # （`api/upload.py`）。将来有人往 `FILE_MIMES` 里加了 `text/plain`，
+    # 这条会立刻拦下——而 `attachments_role_allowed` 的 CHECK 只校验 `role`
+    # 字符串，不校验 mime，拦不住。
+    "doc": (
+        "application/pdf",
+        "application/zip",
+        "application/msword",
+        "application/vnd.",
+    ),
 }
 
 # 各格式的字节头。判据只认前缀，不看长度字段——我们要的是「能不能当图存」，

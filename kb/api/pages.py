@@ -34,26 +34,64 @@ UPLOAD_MAX_BYTES = config.UPLOAD_MAX_BYTES
 #: 实际只收 8 MB，他会一直压不到能传为止）。
 UPLOAD_MAX_MB = UPLOAD_MAX_BYTES // (1024 * 1024)
 
-#: 上传失败的文案（M1-03）。键是 HTTP 状态码，值是**给人看的一句话**。
+#: 文件族的本地预检上限（M1-04）。与图片那一份同样不写死数字：两处各写一次
+#: 必然漂移，而漂移后的表现是「提示 64 MB，实际只收 32 MB」——没有任何检查
+#: 会报错。前端的预检只是拦住 99% 的超限（后端 413 会立刻关连接，部分浏览器
+#: 把那一幕报成「网络错误」，中文文案就丢了），**判据仍在后端**。
+UPLOAD_FILE_MAX_BYTES = config.UPLOAD_FILE_MAX_BYTES
+UPLOAD_FILE_MAX_MB = UPLOAD_FILE_MAX_BYTES // (1024 * 1024)
+
+#: `accept` 的取值。**图片 mime + 文件扩展名混写**，理由：
+#: Windows 与安卓的文件选择器对 OOXML 的 mime 识别不统一（`.docx` 有时报
+#: `application/octet-stream`、有时报空），只写 mime 会让用户在选择器里
+#: **看不到自己的 docx**，误以为「这个库不支持 Word」。
+#: `accept` 只是选择器的过滤提示，**不是判据**——服务端不看它（族由字节判）。
+UPLOAD_ACCEPT = (
+    "image/png,image/jpeg,image/gif,image/webp,image/avif,"
+    ".pdf,.doc,.docx,.xls,.xlsx,.zip"
+)
+
+#: 上传失败的文案（M1-03 起）。**按「族 → 状态码」两级**。
 #:
-#: 三条约束，每条都对应一种错误做法：
+#: 三条约束（M1-03 定下的，一条没变）：
 #:
 #: 1. **不出现状态码**：用户非技术背景（AGENTS.md §2），「HTTP 413」对他不是
 #:    一句话。文案只说他该做什么。
 #: 2. **放在 Python 里而不是 JS 里**：`tests/test_pages_upload.py` 要逐条断言
-#:    「覆盖了这五个码、每条都是中文、都不含状态码原文」，而 JS 字符串在
-#:    Python 用例里只能靠正则捞。放这里一张 dict 就够，还能被直接 import。
-#: 3. **每条对应一个不同的下一步动作**：413 压缩/换图、415 换格式、
-#:    400 重存一次、507 清回收站、401 重新登录。合并文案等于让用户无从下手。
+#:    「每类失败都有中文文案、都不含状态码」，而 JS 字符串在 Python 用例里
+#:    只能靠正则捞。放这里一张 dict 就够，还能被直接 import。
+#: 3. **每条对应一个不同的下一步动作**：413 压缩/换文件、415 换格式、
+#:    400 重传一次、507 清回收站、401 重新登录。合并文案等于让用户无从下手。
 #:
-#: 413 的文案含具体数字（「上限 16 MB」），它由 `UPLOAD_MAX_MB` 拼出来：
-#: 只说「文件太大」用户不知道该压到多小。
-UPLOAD_ERRORS: dict[int, str] = {
-    413: f"这张图太大了（上限 {UPLOAD_MAX_MB} MB）",
-    415: "这个格式存不了，只支持 PNG / JPEG / GIF / WebP / AVIF",
-    400: "这张图打不开，可能已经损坏",
-    507: "平板空间不够了，先清一下回收站",
-    401: "登录过期了，正在跳回登录页",
+#: ## 为什么是嵌套 dict 而不是 `(族, 状态码)` 元组做键
+#:
+#: 这张表会被 `json.dumps` 塞进首页的 JS（`KB_UPLOAD_ERRORS`），而
+#: `json.dumps` 的键只能是 str/int/float/bool/None——元组做键在 `json.dumps`
+#: 那一刻抛 `TypeError`，而抛点在页面渲染里，表现是「首页 500」。
+#: 两级之后外层键是 `"image"` / `"file"` / `"any"`（str），内层是状态码（int），
+#: 两者 json 都接受。前端取值：先按族取，取不到再按 `any` 取。
+#:
+#: 族由客户端的 `file.type` 选（**只用来选文案**，选错最坏结果是一句措辞
+#: 不对的提示——服务端按字节判族）。
+UPLOAD_ERRORS: dict[str, dict[int, str]] = {
+    "image": {
+        413: f"这张图太大了（上限 {UPLOAD_MAX_MB} MB）",
+        415: "这个格式存不了，只支持 PNG / JPEG / GIF / WebP / AVIF",
+        400: "这张图打不开，可能已经损坏",
+    },
+    "file": {
+        413: f"这个文件太大了（上限 {UPLOAD_FILE_MAX_MB} MB），压缩一下或拆开再传",
+        415: (
+            "这个文件存不了：只收 PDF、Word（.doc/.docx）、"
+            "Excel（.xls/.xlsx）和 zip 压缩包"
+        ),
+        400: "这个文件打不开，可能没传完，重新传一次",
+    },
+    "any": {
+        507: "平板空间不够了，先清一下回收站",
+        401: "登录过期了，正在跳回登录页",
+        500: "保存失败，请再试一次",
+    },
 }
 
 #: 兜底文案。网络错误与未列出的状态码都落到它。
@@ -282,13 +320,13 @@ def home_page(
 <body><div class="card">
   {banner}
   <h1>你好，{html.escape(username)}</h1>
-  <p class="muted">粘一条链接、一段文字或一张截图进来，先存下，后台慢慢处理。</p>
+  <p class="muted">粘一条链接、一段文字、一张截图或一个文件进来，先存下，后台慢慢处理。</p>
   <form class="composer" id="composer">
-    <textarea id="q" rows="2" placeholder="粘贴链接、一段文字，或直接把截图粘进来；也可以拖一张图到这里"></textarea>
+    <textarea id="q" rows="2" placeholder="粘贴链接、一段文字，或直接把截图粘进来；也可以拖一张图或一个文件到这里"></textarea>
     <button id="save" type="submit">存起来</button>
-    <button id="kb-pick" type="button">选图片</button>
-    <input id="kb-file" type="file" accept="image/*" multiple hidden>
-    <div class="muted" style="margin:8px 0 0">支持 PNG / JPEG / GIF / WebP / AVIF；也可以点「选图片」挑一张</div>
+    <button id="kb-pick" type="button">选文件</button>
+    <input id="kb-file" type="file" accept="{UPLOAD_ACCEPT}" multiple hidden>
+    <div class="muted" style="margin:8px 0 0">支持图片（PNG / JPEG / GIF / WebP / AVIF）、PDF、Word、Excel、zip 压缩包；也可以点「选文件」挑一个</div>
     <div class="kb-preview" id="kb-preview"></div>
     <div class="err" id="ce"></div>
   </form>
@@ -333,41 +371,66 @@ def home_page(
     location.replace('/login');
   }});
 
-  // ── 图片上传（M1-03）：粘贴 / 拖拽 / 点选三个入口共用一个 uploadOne ──
+  // ── 上传（M1-03 图片 + M1-04 文件）：粘贴 / 拖拽 / 点选共用一个 uploadOne ──
   //
   // 三个入口的差别只有一个：「怎么拿到 File」。
   //   粘贴  e.clipboardData.items 里 kind==='file' 且 type 以 image/ 开头的项
-  //   拖拽  e.dataTransfer.files
-  //   点选  input.files
+  //   拖拽  e.dataTransfer.files（图片与文件都能拖进来）
+  //   点选  input.files（accept 是混写，见下方常量）
   const picker = document.getElementById('kb-file');
   const preview = document.getElementById('kb-preview');
   const KB_UPLOAD_ERRORS = {json.dumps(UPLOAD_ERRORS, ensure_ascii=False)};
   const KB_UPLOAD_FALLBACK = {json.dumps(UPLOAD_ERROR_FALLBACK, ensure_ascii=False)};
   const KB_UPLOAD_MAX_BYTES = {UPLOAD_MAX_BYTES};
+  const KB_UPLOAD_MAX_FILE_BYTES = {UPLOAD_FILE_MAX_BYTES};
   const KB_UPLOAD_MAX_FILES = {UPLOAD_MAX_FILES};
 
+  // 族**只用来选文案与本地预检的上限**，不用来选分支——服务端按内容判族
+  // （前端 `file.type` 由浏览器按扩展名映射给出，`.doc` 常常是空串）。
+  // 猜错的后果是「用文件的上限预检一个图片」，即放宽而不是收紧，
+  // 最坏是多传一个会被后端 413 的请求。
+  function familyOf(file) {{
+    return (file.type && file.type.indexOf('image/') === 0) ? 'image' : 'file';
+  }}
+
+  function limitOf(family) {{
+    return family === 'image' ? KB_UPLOAD_MAX_BYTES : KB_UPLOAD_MAX_FILE_BYTES;
+  }}
+
+  // 两级取值：先按族，取不到再按 any（507 / 401 / 500 两族共用）。
+  function errTextFor(family, status) {{
+    const byFamily = KB_UPLOAD_ERRORS[family] || {{}};
+    const byAny = KB_UPLOAD_ERRORS.any || {{}};
+    return byFamily[status] || byAny[status] || '';
+  }}
+
   function previewOf(file) {{
+    // 只给图片做预览：`URL.createObjectURL` 一个 PDF 之后 <img> 是空的，
+    // 用户会以为文件没进去。
+    if (familyOf(file) !== 'image') return;
     const img = document.createElement('img');
     img.src = URL.createObjectURL(file);
     img.alt = '待上传的图片';
     preview.appendChild(img);
   }}
 
-  async function uploadOne(file, sendName) {{
+  async function uploadOne(file, sendName, label) {{
     // 本地预检先拦一道：后端回 413 会立刻关连接，部分浏览器把那一幕报成
     // 「网络错误」，于是中文文案丢了、用户看到的是「保存失败」。
-    if (file.size > KB_UPLOAD_MAX_BYTES) {{
-      err.textContent = KB_UPLOAD_ERRORS[413]; return false;
+    const family = familyOf(file);
+    if (file.size > limitOf(family)) {{
+      err.textContent = errTextFor(family, 413); return false;
     }}
     // 只有拖拽与点选传 filename：剪贴板里的 File.name 是 image.png 这类
     // 占位名，写进标题等于每条都叫同一个名字。
     const query = (sendName && file.name)
       ? '?filename=' + encodeURIComponent(file.name) : '';
+    btn.textContent = label;
     let r;
     try {{
       r = await fetch('/api/items/upload' + query, {{
         method: 'POST',
-        // 头只作提示：落库的 mime 由服务端解码出的格式决定
+        // 头只作提示：落库的 mime 由服务端判定（图片走解码，文件走魔数）
         headers: {{'Content-Type': file.type || 'application/octet-stream'}},
         body: file,
       }});
@@ -376,12 +439,12 @@ def home_page(
     }}
     if (r.ok) return true;
     if (r.status === 401) {{
-      err.textContent = KB_UPLOAD_ERRORS[401];
+      err.textContent = errTextFor(family, 401);
       location.replace('/login');
       return false;
     }}
     const data = await r.json().catch(() => ({{}}));
-    err.textContent = KB_UPLOAD_ERRORS[r.status]
+    err.textContent = errTextFor(family, r.status)
       || (data && data.error) || KB_UPLOAD_FALLBACK;
     return false;
   }}
@@ -391,13 +454,17 @@ def home_page(
     if (!all.length) return;
     const picked = all.slice(0, KB_UPLOAD_MAX_FILES);
     err.textContent = all.length > KB_UPLOAD_MAX_FILES
-      ? '一次最多 ' + KB_UPLOAD_MAX_FILES + ' 张，已忽略后面的' : '';
+      ? '一次最多 ' + KB_UPLOAD_MAX_FILES + ' 个，已忽略后面的' : '';
     picked.forEach(previewOf);
-    btn.disabled = true; btn.textContent = '存图…';
-    // 串行逐张发：一个请求只能装一个 blob，而串行 3 张、每张不到 1 秒，
-    // 用户等得住；失败只影响那一张。
+    btn.disabled = true; btn.textContent = '存…';
+    // 串行逐个发：一个请求只能装一个 blob，而串行 3 个、每个不到 1 秒，
+    // 用户等得住；失败只影响那一个。
+    //
+    // **进度里要带计数**：文件比图大得多，串行三个 64 MB 在局域网外要几十秒，
+    // 只有一个「存…」的话用户会以为卡死。
     for (let i = 0; i < picked.length; i += 1) {{
-      const ok = await uploadOne(picked[i], sendName);
+      const label = '存第 ' + (i + 1) + ' 个（共 ' + picked.length + ' 个）…';
+      const ok = await uploadOne(picked[i], sendName, label);
       if (!ok) {{ btn.disabled = false; btn.textContent = '存起来'; return; }}
     }}
     location.reload();
@@ -490,11 +557,22 @@ _STATUS_LABELS: dict[str, tuple[str, str]] = {
     "none": ("—", "idle"),
 }
 
+#: 列表副标题的回落文案（按 `items.kind`）。
+#:
+#: `_item_row` 原来写的是 `item.source_domain or "纯文字"`，而图片与文件条目的
+#: `source_domain` 是空串——于是**一张图在列表里显示成「纯文字」**，那是错的
+#: （M1-03 交付时就存在，本轮顺带修掉）。文件条目更是必须显示「文件」：
+#: 它是用户在列表里唯一能看到的类型线索之一（另一个是标题里的扩展名）。
+#:
+#: 不登记 `link` / `note` 等：它们的副标题是域名或「纯文字」，仍然落在兜底里。
+_KIND_FALLBACK = {"file": "文件", "image": "图片"}
+
 
 def _item_row(item: ItemSummary) -> str:
     label, css = _STATUS_LABELS.get(item.status, ("—", "idle"))
     title = item.title or "未命名"
-    meta = item.source_domain or "纯文字"
+    # 副标题：有域名就显示域名；否则按 kind 回落（图片/文件），再否则「纯文字」。
+    meta = item.source_domain or _KIND_FALLBACK.get(item.kind, "纯文字")
     return (
         '<div class="row item">'
         f'<div class="item-main"><div class="item-title">{html.escape(title)}</div>'

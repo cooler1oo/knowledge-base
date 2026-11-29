@@ -5,7 +5,9 @@
 1. `layout.is_valid_key(key)` 不通过 → **404**（不是 400，避免成为存在性探针）
 2. `attachments.mime_for_key` 查不到 → 404
 3. 拼路径并确认仍在 `media_root` 之内 → 不在则 404
-4. `FileResponse(path, media_type=mime)` + `Cache-Control`
+4. `FileResponse(path, media_type=mime)` + 三个响应头：
+   `Cache-Control`（全部）、`X-Content-Type-Options: nosniff`（全部，含 404）、
+   `Content-Disposition: attachment`（只给不可预览族）
 
 ## 为什么格式校验要先于查库
 
@@ -56,14 +58,72 @@ Handler = Callable[[Request], Awaitable[Response]]
 #: 内容不可变（key 由内容哈希派生），所以给一年。
 CACHE_CONTROL = "private, max-age=31536000, immutable"
 
+#: 响应头的字面名。写成常量是因为它出现在两个地方（404 与 200），
+#: 而拼错一个字母的表现是「防护头只在一个分支上存在」——没有任何东西会报错。
+_NOSNIFF_HEADER = "X-Content-Type-Options"
+
+#: 关闭类型嗅探。**对本轮的直接意义**：一个内容是 HTML 的文件即使在某一层
+#: 被错标成 `application/pdf`，老浏览器也不会按内容把它当网页执行。
+#: 加在**所有**媒体响应（含 404）上——它是我们唯一能防「某一层错标 mime
+#: 被浏览器当真」的地方，而 404 也是同一个源站返回的字节。
+NOSNIFF = "nosniff"
+
+#: 不可预览族的下载头。文件名用 `storage_key` 的 basename
+#: （`<32 位 hex>.pdf`）——原始文件名在 `items.title` 里，而 `/api/media`
+#: 只有一个 key。要给「报告.pdf」这样的下载名就得 join `items` 再拼一个头，
+#: 那是详情页的事（M10），本轮给哈希：不好看，但**正确**。
+_DISPOSITION_TEMPLATE = 'attachment; filename="{name}"'
+
 
 def _not_found() -> Response:
     """404 的**唯一**出口。三种拒绝共用它，保证响应形状不泄露拒绝原因。
 
     不用 `JSONResponse`：`<img>` 拿到 JSON 会在控制台报解析错误，
     而一个空的 404 与「图片不存在」的语义完全一致。
+
+    仍然带上 `nosniff`：三种拒绝里就有「格式不合法的 key」，那是一个
+    攻击者可控的输入，给它一个不带防护头的响应没有道理。
     """
-    return Response(status_code=404)
+    return Response(status_code=404, headers={_NOSNIFF_HEADER: NOSNIFF})
+
+
+def _disposition_for(mime: str, key: str) -> str | None:
+    """不可预览的类型 → `Content-Disposition: attachment`；图片 → `None`。
+
+    ## 为什么图片不加
+
+    加了之后 `<img src>` 仍然能显示（`Content-Disposition` 只影响顶层导航），
+    但「把图片地址直接在新标签页打开」会变成下载。M7-01 的大图预览与
+    M10-08 的看图都要那个行为，而本轮没有任何理由提前把它关掉。
+
+    ## 为什么文件族全加
+
+    PDF 在现代浏览器里是**内联渲染**的（内置查看器）。虽然 PDF 查看器是
+    沙箱化的、且我们已经验过 `%PDF-` 魔数，但「浏览器永不解析我们存的文件」
+    是一条更强的性质，代价只是用户多点一次「下载」。而 M10-08 的阅读与标注
+    才会需要内联，那是另一个轮次、会有它自己的开关。
+
+    ## 为什么按 `layout.is_previewable` 而不是在这里列六个文件 mime
+
+    判据只有一处，且它的默认方向是安全的那一侧：将来加新文件格式时，
+    漏登记的表现是「新格式默认按附件下载」，而不是「默认内联打开」。
+    """
+    if layout.is_previewable(mime):
+        return None
+    name = key.rsplit("/", 1)[-1]
+    return _DISPOSITION_TEMPLATE.format(name=name)
+
+
+def _headers_for(mime: str, key: str) -> dict[str, str]:
+    """`/api/media` 的全部响应头。两件事集中一处，免得有人只加一个。"""
+    headers = {
+        "Cache-Control": CACHE_CONTROL,
+        _NOSNIFF_HEADER: NOSNIFF,
+    }
+    disposition = _disposition_for(mime, key)
+    if disposition is not None:
+        headers["Content-Disposition"] = disposition
+    return headers
 
 
 def file_response(pool: Pool, media_root: Path) -> Handler:
@@ -99,8 +159,10 @@ def file_response(pool: Pool, media_root: Path) -> Handler:
         return FileResponse(
             path,
             media_type=mime,
-            # ④ 一年的 immutable。key 由内容哈希派生，同 key 字节永不改变。
-            headers={"Cache-Control": CACHE_CONTROL},
+            # ④ 一年的 immutable + nosniff（全部）+ `Content-Disposition`
+            #    （只给不可预览族）。三件事见 `_headers_for` 与
+            #    `_disposition_for` 的 docstring。
+            headers=_headers_for(mime, key),
         )
 
     return handler

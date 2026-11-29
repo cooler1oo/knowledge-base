@@ -37,7 +37,7 @@ import shutil
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Literal
+from typing import IO, Callable, Literal
 
 from . import config, layout, plan, sniff
 from .encode import EncodeError, ImageEncoder, PillowEncoder, UnsupportedImageError
@@ -472,7 +472,7 @@ def write_bytes(media_root: Path, key: str, data: bytes) -> None:
         return
 
     incoming = media_root / config.INCOMING_DIR
-    temp_path = incoming / f"{uuid.uuid4().hex}.part"
+    temp_path = _incoming_temp_path(media_root)
     try:
         incoming.mkdir(parents=True, exist_ok=True)
         final_path.parent.mkdir(parents=True, exist_ok=True)
@@ -483,6 +483,18 @@ def write_bytes(media_root: Path, key: str, data: bytes) -> None:
         # 磁盘满、只读、权限不足。清掉临时文件避免 `.incoming/` 堆积。
         _unlink_quietly(temp_path)
         raise
+
+
+def _incoming_temp_path(media_root: Path) -> Path:
+    """`.incoming/<uuid>.part` 的完整路径。**两条落盘路径共用这一个命名。**
+
+    `write_bytes`（内存里的完整字节）与 `Spool`（流式）都先落这里再
+    `os.replace` 过去。两处各自拼一次 `f"{uuid4().hex}.part"` 的后果不是重复
+    一行，是「哪天有人给临时文件名加个前缀标出族，只改了一处」——而那时
+    `clean_incoming` 仍然扫整个目录，所以**不会有任何东西报错**，
+    只是磁盘上多出一类没人认识的残留。
+    """
+    return media_root / config.INCOMING_DIR / f"{uuid.uuid4().hex}.part"
 
 
 def free_bytes(media_root: Path) -> int | None:
@@ -501,6 +513,148 @@ def free_bytes(media_root: Path) -> int | None:
         return shutil.disk_usage(target).free
     except OSError:
         return None
+
+
+class Spool:
+    """文件路径的流式落盘：`.incoming/<uuid>.part` → 原子改名到正式路径。
+
+    ## 为什么不用 `write_bytes`
+
+    `write_bytes` 收的是已经完整的 `bytes`，而文件路径的整个意义是**不把
+    64 MiB 攒在内存里**。两者共用的是「同分区 `.incoming/` + `os.replace`」
+    这个做法（R8 已落地并真机验过），不是同一段代码——硬合并会让
+    `write_bytes` 多出一个「数据从哪来」的参数，而它的两个现有调用点
+    都不需要那个参数。
+
+    ## 上下文管理器：没 `place` 就自动删
+
+    ```
+    with persist.Spool.create(media_root) as spool:
+        ...
+        spool.place(media_root, key)     # 唯一「不删」的出口
+    ```
+
+    为什么做成上下文而不是让调用方记得删：文件路径上有四条提前返回
+    （413 超限、415 格式、400 损坏、200 幂等命中）与三个异常出口，
+    每一处都要手写清理——漏一处的表现是 `.incoming/` 被慢慢吃掉，
+    而 `clean_incoming()` 只在进程启动时跑（平板连续开机几天，
+    这段时间里没人回收）。
+
+    ## 为什么增量算 sha256
+
+    文件不重编码，所以「落盘字节」==「上传字节」，增量哈希就是最终哈希。
+    图片路径做不到这一点（哈希对象是重编码后的字节），所以两条路径的
+    sha256 来源本来就不同，这不构成不一致。
+
+    ## 阻塞口径
+
+    `write()` 在事件循环里同步写盘。与今日一致——图片路径的 `rewrite` 已经在
+    循环里阻塞 100–300 ms。不引入 `run_in_threadpool`：那会让「写入顺序」与
+    「`os.replace` 的时机」跨线程，而单用户场景下多出的复杂度没有对应的收益。
+    """
+
+    #: 临时文件的绝对路径。`place` 之后这个路径就不存在了。
+    path: Path
+    #: 已写入的字节数。`finish()` 之前是「当前值」。
+    size_bytes: int
+    #: `finish()` 之后的十六进制 sha256；之前是空串。
+    sha256: str
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.size_bytes = 0
+        self.sha256 = ""
+        self._hasher = hashlib.sha256()
+        self._handle: IO[bytes] | None = open(path, "wb")  # noqa: SIM115 由本类负责关闭
+        self._placed = False
+
+    @classmethod
+    def create(cls, media_root: Path) -> Spool:
+        """建 `.incoming/` 并打开一个全新的临时文件。
+
+        磁盘满 / 只读 / 权限不足在这里就抛 `OSError`（建目录或 `open` 失败），
+        调用方映射成 507——**在第一个字节落盘之前**，这是磁盘闸门的唯一原则。
+        """
+        (media_root / config.INCOMING_DIR).mkdir(parents=True, exist_ok=True)
+        return cls(_incoming_temp_path(media_root))
+
+    def write(self, chunk: bytes) -> None:
+        """追加一块字节并计入 sha256。
+
+        空块直接返回：`request.stream()` 在 `more_body` 之后会吐出空块，
+        而 `hashlib.update(b"")` 是无操作——多一次分支只为可读性。
+        """
+        if self._handle is None:
+            # 编程错误：`finish()`/`place()` 之后再写。抛而不是静默丢弃，
+            # 静默丢弃的表现是「文件少了一段而 sha256 恰好与它自洽」。
+            raise RuntimeError("Spool 已收尾，不能再写入")
+        if not chunk:
+            return
+        self._handle.write(chunk)
+        self._hasher.update(chunk)
+        self.size_bytes += len(chunk)
+
+    def finish(self) -> tuple[int, str]:
+        """收尾：flush 并关闭句柄，返回 `(size_bytes, sha256)`。
+
+        不 fsync：与 `write_bytes` 同一口径（R8 决定不做 fsync——`.part` 残留
+        由启动清理回收，而 fsync 在平板的闪存上会让每次上传多 10–30 ms）。
+
+        **必须关闭句柄**：`place` 的 `os.replace` 在 Windows 上对仍打开的源
+        文件会失败（共享冲突）。而本项目就在 Windows 上开发、在 Linux 上跑，
+        两条路都得成立。
+        """
+        if self._handle is not None:
+            self._handle.flush()
+            self._handle.close()
+            self._handle = None
+            self.sha256 = self._hasher.hexdigest()
+        return self.size_bytes, self.sha256
+
+    def place(self, media_root: Path, key: str) -> None:
+        """临时文件 → `media_root/key`。目标已存在时只删临时文件。
+
+        key 里含内容 sha256，所以「目标已存在」必然是同内容（重传同一个
+        烧掉的编号是不可能的：每次上传都新预留一个 id）。这时把临时文件删掉
+        就够——重写一遍只是多一次 IO。
+
+        失败抛 `OSError`（磁盘满 / 只读 / 权限）→ API 层 507。**抛之前先删
+        临时文件**：磁盘满时把 `.part` 留成垃圾是最坏的一种失败形态
+        （用户清理了空间，垃圾还在，而且它长得像正式文件）。
+        """
+        self.finish()
+        final_path = media_root / key
+        self._placed = True
+        if final_path.exists():
+            self.discard()
+            return
+        try:
+            final_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(self.path, final_path)
+        except OSError:
+            self.discard()
+            raise
+
+    def discard(self) -> None:
+        """删临时文件。失败只记 debug（与 `persist._unlink_quietly` 同口径）。
+
+        幂等：已经删过、已经 `place` 过，再调一次都不抛。
+        """
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            except OSError:  # noqa: BLE001 关不掉也不影响删除，下面照样 unlink
+                log.debug("临时文件句柄关闭失败：%s", self.path)
+            self._handle = None
+        _unlink_quietly(self.path)
+
+    def __enter__(self) -> Spool:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        """没 `place` 就带走临时文件。**这是上下文管理器的全部意义。**"""
+        if not self._placed:
+            self.discard()
 
 
 class _Skip(Exception):
@@ -655,6 +809,7 @@ __all__ = [
     "DEFAULT_STAGE_BUDGET_SEC",
     "MAX_IMAGES_PER_ITEM",
     "MediaStage",
+    "Spool",
     "clean_incoming",
     # 上传路径（M1-03）用的四个入口。`store_bytes` 是「一条龙」，另外三个
     # 是它的两半——上传端点需要在「编码」与「写盘」之间插一次查重。

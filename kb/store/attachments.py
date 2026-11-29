@@ -145,13 +145,18 @@ select count(*) from ins
 
 _MIME_SQL = "select mime from attachments where storage_key = :k"
 
-#: 上传幂等查询（M1-03）。**限定 `role='image'` 与 `i.kind='image'`**，
-#: 并排除已软删的条目——三条理由都在 `find_image_by_sha256` 的 docstring 里。
-_FIND_IMAGE_BY_SHA_SQL = """
+#: 上传幂等查询（M1-03 起，M1-04 泛化）。**按 `(role, kind)` 双限定**，
+#: 并排除已软删的条目——三条理由都在 `find_by_sha256` 的 docstring 里。
+#:
+#: `role` / `kind` 走 bind 参数而不是字面量：M1-03 时这里写死 `'image'`，
+#: M1-04 要给文件族加 `('doc', 'file')`。参数化之后**两条查询共用这一份 SQL**
+#: ——复制一份的后果不是多 20 行，是「哪天把 `deleted_at is null` 那条守卫
+#: 改了一处」，而那类漂移不会报错，只会在某一天表现成「删掉的条目又被当成存过」。
+_FIND_BY_SHA_SQL = """
 select a.item_id
   from attachments a
   join items i on i.id = a.item_id
- where a.sha256 = :sha and a.role = 'image' and i.kind = 'image'
+ where a.sha256 = :sha and a.role = :role and i.kind = :kind
    and i.deleted_at is null
  order by a.id desc
  limit 1
@@ -204,38 +209,59 @@ def replace_for_item(
     return 0 if written is None else int(str(written))
 
 
-def find_image_by_sha256(conn: pg8000.native.Connection, sha256: str) -> int | None:
-    """按内容指纹找一条**活着的**图片条目。找到返回 `items.id`，找不到返回 `None`。
+def find_by_sha256(
+    conn: pg8000.native.Connection, sha256: str, *, role: str, kind: str
+) -> int | None:
+    """按内容指纹找一条**活着的、同族的**条目。返回 `items.id` 或 `None`。
 
     ## 为什么 `storage_key` 不能干这件事
 
     `storage_key = sha256(item_id + 内容)`，同一个内容在不同条目上算出不同 key。
-    「这张图是不是存过」只有 `sha256` 列能回答。这也是 M1-03 要补一条
+    「这份内容是不是存过」只有 `sha256` 列能回答。这也是 M1-03 要补一条
     `attachments_sha256` 索引的原因（原表有列没索引，每次上传全表扫）。
 
     ## 为什么要 join `items` 并排除已软删
 
     软删（M4-03）只 `update items set deleted_at = now()`，`attachments` 行原样
-    保留（回收站恢复要能恢复出完整内容，包括图）。所以命中一条**已删**条目的
-    可能性是常态，不是边界情况。
+    保留（回收站恢复要能恢复出完整内容，包括图与文件）。所以命中一条**已删**
+    条目的可能性是常态，不是边界情况。
 
     它的处理是「**不命中**，存成新条目」：软删的语义是「我不想看到它」，
     把它当成「已存在」会让一次粘贴变成静默失败——界面回「已存过（id=37）」，
     可列表里没有 37，它在回收站里、标题是空的，用户认不出是哪张。
-    代价是磁盘上多一份 ≤2 MiB 的字节，与「用户以为图丢了」相比不值一提。
+    代价是磁盘上多一份字节，与「用户以为文件丢了」相比不值一提。
 
-    ## 为什么限定 `role='image'` 与 `i.kind='image'`
+    ## 为什么泛化而不是加一个 `find_file_by_sha256`
 
-    不加这两个条件时，一条视频的封面（`role='cover'`）若与用户上传的图字节相同，
-    查询会返回那条**视频**条目 —— 用户粘一张图，界面回「已存过，id=37」，
-    点进去是一段视频。字节相同不代表语义相同，而幂等的承诺是「同一条内容」。
+    SQL 完全相同，只有两个字面量不同（`a.role='image'`、`i.kind='image'`）。
+    复制一份的后果不是多 20 行，是上面那条 `deleted_at is null` 守卫与
+    `order by a.id desc` 会在两个函数里各自演化。参数化之后 `role` / `kind`
+    走 bind 参数，注入面不变。
+
+    ## 以后再加视频/音频会不会第三次复制
+
+    不会。函数已经接受任意 `(role, kind)`，新增形态只在调用点传新值。
+    判断标准写在这里：**当这个函数的形参表出现第 3 个「形态专用」参数时，
+    说明它又在长第二份实现**，那时该拆的是抽象而不是再复制一份。
+
+    ## 为什么必须限定 role 与 kind
+
+    字节相同不代表语义相同。两条具体后果：
+
+    | 不加限定时的误命中 | 用户看到 |
+    |---|---|
+    | 一条视频的封面（`role='cover'`）与上传的图字节相同 | 粘一张图 →「已存过，id=37」→ 点进去是一段视频 |
+    | 一份 PDF 与一张字节相同的图互相命中 | 传一份 PDF →「已存过，id=37」→ 点进去是一张图 |
+
+    文件族与图片族的 `(role, kind)` 分别是 `('doc','file')` 与
+    `('image','image')`，所以两条路径永不互相命中。
 
     ## 为什么 `order by a.id desc limit 1`
 
-    同一份内容可能出现在多条条目上（跨条目不合并，见设计 §5.2 的三条理由）。
+    同一份内容可能出现在多条条目上（跨条目不合并，见 M1-03 设计 §5.2）。
     取最新的那条：用户最可能刚存过它，而「旧的还在」这件事对他没有意义。
     """
-    rows = conn.run(_FIND_IMAGE_BY_SHA_SQL, sha=sha256)
+    rows = conn.run(_FIND_BY_SHA_SQL, sha=sha256, role=role, kind=kind)
     if not rows:
         return None
     value: Any = rows[0][0]
