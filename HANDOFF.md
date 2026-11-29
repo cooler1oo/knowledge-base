@@ -4,7 +4,7 @@
 > 项目事实看 `AGENTS.md`，进度看 `任务总表-2026-11-28.csv`，设计看 `docs/tech/`。
 > **本文件会随项目推进过时。过时了就改，不要留旧话。**
 
-最后更新：2026-11-29 14:25
+最后更新：2026-11-29 15:35
 
 ---
 
@@ -17,7 +17,7 @@ python -m tools.eng_checks --all           # 交付前自检
 python -m pytest -q                        # 本地全量
 ```
 
-进度：**137 行任务，58 done / 79 todo；P0 完成 26/42。**
+进度：**137 行任务，59 done / 78 todo；P0 完成 27/42。**
 
 ---
 
@@ -83,8 +83,9 @@ ssh ... '/opt/kb-venv/bin/python -m kb.store.migrate --check'  # 再跑一次必
 | 序 | 任务 | 状态 |
 |---|---|---|
 | L1 数据安全 | E-24 备份 / E-25 恢复演练 / E-23 告警 | ✅ 全完成，真机验过 |
-| L2 入料 | **M1-03 图片上传** ← 当前 | 待做 |
-| L2 | M1-04 文件上传 / M2-10 失败可见可重试 / M1-02 分享接收 | 待做 |
+| L2 入料 | M1-03 图片上传 / 粘贴截图 | ✅ 全完成，真机验过（220 条真库用例 + 22 项端到端） |
+| L2 入料 | **M1-04 文件上传（PDF/Word/Excel/压缩包）** ← 当前 | 待做（技术方案 T9 的 PDF 判据随它交付） |
+| L2 | M2-10 失败可见可重试 / M1-02 分享接收 | 待做 |
 | L3 | M9-02 会话 / M9-03 限流 / M9-05 队列状态 / M3-05 OCR | 待做（M3-05 卡模型） |
 | L4 | M4-05 导出 / M5-* 筛子标签 / M6-* 检索增强 / 前端 / E-34 设置页 | 待做 |
 
@@ -103,6 +104,8 @@ ssh ... '/opt/kb-venv/bin/python -m kb.store.migrate --check'  # 再跑一次必
 | **钩子判据** | 改代码没带任务表被拦 | 判据是「记账自洽」不是「本笔带表格」。跑 `python -m tools.eng_checks --task-table` 看哪里不一致 |
 | **沙箱** | 命令报 `SANDBOX PERMISSION DENIED` | 对需要的命令加 `dangerouslyDisableSandbox: true` 重试 |
 | **Tailscale 状态滞后** | `tailscale status` 显示 offline，但 SSH 能通 | 以 SSH 实际结果为准，别信 status |
+| **`pytest --basetemp`** | 全量跑完收尾时报 `FileNotFoundError` 一大片（实测 205 条 ERROR），看似测试炸了 | 沙箱的删除守卫在 pytest 清理编号临时目录时拦了一下。**别用 `--basetemp`**；全量这样跑：`python -m pytest -q > .pytest-run.log 2>&1; echo EXIT=$?; grep -E "^[0-9]+ passed" .pytest-run.log` |
+| **`python-multipart` 没有** | 本机与平板 `import multipart` 都是 `ModuleNotFoundError`，`pyproject.toml` 也没声明 | 上传因此走**原始 body**（`kb/api/upload.py`），不用 `request.form()`。要用 multipart 就得先在平板装上并写进依赖，否则是「本机绿、真机 500」 |
 
 ---
 
@@ -133,6 +136,8 @@ ssh ... '/opt/kb-venv/bin/python -m kb.store.migrate --check'  # 再跑一次必
 | 任务表判据 | `tools/eng_checks/task_table.py` | 「活干了没记账」和「记账与代码事实不符」两条 |
 | 复审白名单 | `tools/doc_checks/reuse.py` | 别把真实许可改写成假的来骗过检查 |
 | 测试留痕 | `tests/conftest.py` → `.pytest_cache/kb-last-green.json` | `--all` 比对内容哈希，内容变了就要重跑 |
+| 上传传输形态 | `kb/api/upload.py`（原始 body + `?filename`） | 改回 multipart 要先解决 `python-multipart` 未装未声明（见 §3 环境坑），并重做 413 的判据（框架会把超限变成 400 + 英文文案） |
+| 上传的写入顺序 | `kb/store/uploads.py`：`nextval` 预留 id → 写盘 → 一条语句写三表 | 顺序反了就会留下「用户看得见的空卡片」。设计 §3.5.1 有四条路线对照，别用 `soft_delete` + `purge` 兜底 |
 
 ---
 
@@ -143,8 +148,9 @@ ssh ... '/opt/kb-venv/bin/python -m kb.store.migrate --check'  # 再跑一次必
 | **告警没有推送渠道**（SMTP 未配） | 只能打开网页看首页红条，手机收不到 | 用户提供邮箱 + SMTP 授权码后配 `KB_ALERT_SMTP_*`，跑 `python scripts/kb_alert.py --test-notify` |
 | **异地备份未做** | 平板摔了数据一起没，同盘备份不算真备份 | E-23 第三块；`kb/backup/config.py` 已支持 `KB_BACKUP_REPO` 指 `sftp:` |
 | **物理删 vs 磁盘孤儿文件** | `purge` 只删行，`media_root` 下文件成孤儿 | 差值 > 1GB 时补 `kb.media.gc`。量化方法在 `scripts/verify_backup.py` 的输出里 |
-| **M3-05 OCR** | 卡在没视觉模型 | 模型配好后按 `docs/tech/2026-11-28-M3-05视觉OCR设计.md` 实现 |
-| **前端只有手写 HTML** | 登录页 + 首页 257 行，无框架 | E-26 起做前端工程 |
+| **M3-05 OCR** | 卡在没视觉模型；上传的截图因此**按关键词搜不到**（列表可见、`/api/search?kind=image` 可筛） | 模型配好后按 `docs/tech/2026-11-28-M3-05视觉OCR设计.md` 实现 |
+| **上传的图没有缩略图** | 首页列表行只有标题与状态，看不到图 | M7-01 卡片网格时在 `/api/items` 响应里加 `primaryMedia`/`mediaKey`（本轮刻意不塞进上传那轮） |
+| **前端只有手写 HTML** | 登录页 + 首页（含上传三入口，约 400 行），无框架 | E-26 起做前端工程 |
 | **`/media` 是空目录陷阱** | 备份可能备到空目录还报成功 | 已修：媒体路径不硬编码，走 `media_root_from_env()` |
 
 ---
