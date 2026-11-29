@@ -1,15 +1,31 @@
-"""五项健康检查。
+"""五项健康检查 + 两个告警摘要字段（E-23 T04）。
 
 口径按技术方案 §8.2：
 
 ```
 { "ok": true, "dbOk": true, "meiliOk": true, "workerOk": true,
-  "diskFreeGb": 42.1, "workerHeartbeatAt": "..." }
+  "diskFreeGb": 42.1, "workerHeartbeatAt": "...",
+  "alertsOpen": 1, "alertsWorst": "warn" }
 ```
 
 `workerOk` 必须有真实写入方（worker 每 30s 写 `settings('worker_heartbeat')`）。
 本轮还没有 worker，所以它就该是 `false`——**不许为了变绿而写死 true**，
 否则这个字段永远通过，等于没有。
+
+## E-23 只加两个输出键，不改任何既有键的语义
+
+`ok` 的定义**不变**，仍是 `dbOk and meiliOk`。告警摘要走 `alertsOpen` /
+`alertsWorst` 两个新字段——`pages.home_page` 与既有用例都依赖 `ok` 的现状，
+把「有未恢复告警」塞进 `ok` 会让「网页能打开但有一条 meili 警告」变成
+整体红，那是把「可用性」与「有告警」两件事混成一件。
+
+## `workerOk`（90 秒）与 `alerts.WORKER_STALE_MINUTES`（15 分钟）必须不同
+
+前者回答「现在打开网页，worker 是不是**正活着**」——只影响一个显示，
+误报无代价，所以 90 秒（= 3 个心跳周期）合适。
+后者回答「要不要**发一封邮件打扰用户**」——不可撤销的动作，
+一次 2 分钟的 GC 停顿就会发一封假邮件，三次之内用户就不再看了。
+合并成一个常量会同时牺牲两边（设计 §4.4）。
 """
 
 from __future__ import annotations
@@ -21,6 +37,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from kb.store import alerts as alerts_store
 from kb.store import settings
 from kb.store.db import Pool
 from kb.store.settings import WORKER_HEARTBEAT_KEY
@@ -84,12 +101,31 @@ def disk_free_gb(path: Path) -> float:
     return round(shutil.disk_usage(target).free / GB, 1)
 
 
+def alerts_summary(pool: Pool) -> tuple[int, str | None]:
+    """未恢复告警的 `(条数, 最严重级别)`。
+
+    **库不可达时返回 `(0, None)` 而不是抛**：`/api/health` 是
+    `PUBLIC_PATHS` 里唯一的 API（无需登录），它挂了会让本项目的「网页能打开
+    但里面全是 500」变成新的故障模式。库挂这件事本身已经由 `dbOk: false`
+    如实反映了，这里只需要不添乱。
+
+    返回 `(0, None)` 的语义是「查不到」而不是「没有告警」——两者在 JSON 里
+    的形状相同，但读的人会先看到 `dbOk: false`，那个字段才是权威。
+    """
+    try:
+        with pool.connection() as conn:
+            return alerts_store.count_open(conn)
+    except Exception:  # noqa: BLE001 健康探针不许抛，库挂=不可用
+        return 0, None
+
+
 def check(pool: Pool, meili_url: str, media_root: Path) -> dict[str, object]:
     now = datetime.now(timezone.utc)
     heartbeat = worker_heartbeat_at(pool)
     worker_alive = heartbeat is not None and now - heartbeat < WORKER_STALE_AFTER
     database = db_ok(pool)
     search = meili_ok(meili_url)
+    alerts_open, alerts_worst = alerts_summary(pool)
     return {
         "ok": database and search,
         "dbOk": database,
@@ -97,4 +133,7 @@ def check(pool: Pool, meili_url: str, media_root: Path) -> dict[str, object]:
         "workerOk": worker_alive,
         "diskFreeGb": disk_free_gb(media_root),
         "workerHeartbeatAt": heartbeat.isoformat() if heartbeat else None,
+        # E-23 新增。**不影响 `ok`**，见模块 docstring。
+        "alertsOpen": alerts_open,
+        "alertsWorst": alerts_worst,
     }
