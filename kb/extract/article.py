@@ -33,8 +33,8 @@ httpx + trafilatura 就够。混成一条路会让「抖音能不能抓通」和
 ## 编码：把字节直接交给 trafilatura
 
 `bare_extraction()` 收 `bytes` 时会自己按 `<meta charset>` 解。中文站里 GBK 页面不少，
-先自己 `decode("utf-8", errors="replace")` 会得到一屏 ``（本机实测），
-而 trafilatura 收到字节是正常的。所以本文件**不手工解码**。
+先自己 `decode("utf-8", errors="replace")` 会得到一屏 U+FFFD 替换字符（本机实测：整段
+正文全是问号），而把字节交给 trafilatura 是正常的。所以本文件**不手工解码**。
 
 ## 元信息只解析一次
 
