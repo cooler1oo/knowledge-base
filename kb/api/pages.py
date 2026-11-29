@@ -12,7 +12,38 @@ from collections.abc import Sequence
 
 from kb.store.items import ItemSummary
 
-_BASE_STYLE = """
+_ALERT_LEVEL_LABEL = {"crit": "严重", "warn": "警告", "info": "信息"}
+
+#: 首页红色横幅（E-23 T04）。**无渠道降级方案的唯一可见入口**。
+#:
+#: 为什么必须有它：用户可能不配 SMTP（不想申请授权码、或不记得密码）。
+#: 若代码里「没有渠道 = 不告警」，那么这个功能在没配渠道时等于不存在，
+#: 而用户以为它装好了——最坏的一种「看起来有其实没有」（与 E-24 §3.1 那个
+#: 0 字节 dump 同类）。所以告警必须在**打开的网页上**看得见：
+#: 非技术用户不会去 `curl` 一个接口。
+#:
+#: 样式约束三条：
+#: 1. `kb-alert-banner` 这个类名被 T04 判据 9 的 `grep -c` 依赖，**不要改**。
+#: 2. 用 `role="alert"`：屏幕阅读器会立刻朗读，而这正是「严重故障」该有的
+#:    打断级别。
+#: 3. 放在 `<h1>` **之上**：横幅是这一页最重要的信息，用户不必滚动就看到。
+_ALERT_BANNER_STYLE = """
+  .kb-alert-banner {
+    display: block; margin: 0 0 18px; padding: 12px 14px; border-radius: 10px;
+    background: #fdeaea; border: 1px solid #f5c2be; color: #a32217;
+    font-size: 14px; line-height: 1.5;
+  }
+  .kb-alert-banner b { font-size: 15px; }
+  .kb-alert-banner a { color: #a32217; }
+  @media (prefers-color-scheme: dark) {
+    .kb-alert-banner { background: #3a1c1a; border-color: #6b2b26;
+                       color: #f2887d; }
+    .kb-alert-banner a { color: #f2887d; }
+  }
+"""
+
+_BASE_STYLE = (
+    """
   :root { color-scheme: light dark; }
   * { box-sizing: border-box; }
   body {
@@ -80,9 +111,10 @@ _BASE_STYLE = """
     .badge.idle { background: transparent; color: #8a8a92; }
   }
 """
+    + _ALERT_BANNER_STYLE
+)
 
-_LOGIN_BODY = """
-  <div class="card">
+_LOGIN_BODY = """  <div class="card">
     <h1>个人知识库</h1>
     <p class="muted">单人自用 · 登录后即可存取</p>
     <form id="f">
@@ -165,6 +197,9 @@ def home_page(
             ("workerOk", "后台 worker"),
             ("diskFreeGb", "剩余空间 (GB)"),
             ("workerHeartbeatAt", "worker 心跳"),
+            # E-23：告警摘要。与 `/api/health` 的字段同名，方便对照。
+            ("alertsOpen", "未恢复告警"),
+            ("alertsWorst", "最严重级别"),
         )
     )
     items_html = (
@@ -173,10 +208,12 @@ def home_page(
         else '<p class="muted">还没有内容，上面粘一条试试。</p>'
     )
     payload = html.escape(json.dumps(health, ensure_ascii=False, indent=2))
+    banner = alert_banner(health)
     return f"""<!doctype html><html lang=zh-CN><head><meta charset=utf-8>
 <meta name=viewport content='width=device-width,initial-scale=1'>
 <title>个人知识库</title><style>{_BASE_STYLE}</style></head>
 <body><div class="card">
+  {banner}
   <h1>你好，{html.escape(username)}</h1>
   <p class="muted">粘一条链接或一段文字进来，先存下，后台慢慢处理。</p>
   <form class="composer" id="composer">
@@ -226,6 +263,42 @@ def home_page(
   }});
 </script>
 </body></html>"""
+
+
+def alert_banner(health: dict[str, object]) -> str:
+    """首页红色横幅：未恢复告警数 + 最严重级别。没有未恢复告警时返回空串。
+
+    **这是无渠道降级方案唯一对人可见的入口**（无渠道时邮件不会来，
+    用户能看到的只有这个红条与 `GET /api/alerts`）。所以它在 `home_page` 里
+    紧跟 `<h1>` 之前，不在 `<details>` 折叠区里。
+
+    ## 用 `alertsOpen` / `alertsWorst` 而不是重新查库
+
+    `health.check()` 已经把这两个值算好了（同一次请求里一次查询）。
+    `pages.py` 不 import `kb.store`（它只做字符串拼装），
+    从 `health` dict 里取是唯一的路径——这也保证了「网页上的数字」与
+    「`/api/health` 的数字」永远是同一个。
+
+    ## 措辞
+
+    `alertsWorst` 是级别字符串（`crit` / `warn`），映射成中文
+    ——用户非技术背景（AGENTS.md §2），`crit` 对他不是一个词。
+    未知级别原样显示而不隐藏：宁可让人看到一个没见过的词，也不要静默吞掉
+    一条告警。
+    """
+    raw_open = health.get("alertsOpen")
+    if not isinstance(raw_open, int) or raw_open <= 0:
+        return ""
+    raw_worst = health.get("alertsWorst")
+    level = str(raw_worst) if raw_worst is not None else "warn"
+    label = _ALERT_LEVEL_LABEL.get(level, level)
+    return (
+        '<div class="kb-alert-banner" role="alert">'
+        f"<b>有 {raw_open} 条未恢复的告警（最严重：{html.escape(label)}）</b><br>"
+        f"故障还没修好之前，同一条不会再重复打扰。"
+        f'查看历史：<a href="/api/alerts">/api/alerts</a>'
+        "</div>"
+    )
 
 
 _STATUS_LABELS: dict[str, tuple[str, str]] = {

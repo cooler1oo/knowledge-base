@@ -1,18 +1,28 @@
-"""Starlette 应用：路由 + 鉴权中间件。
+"""Starlette 应用：路由 + 鉴权中间件 + 告警节拍线程装配（E-23 T04）。
 
-已实现（§8.1 端点表的 1/2/3/4/5/6/28 号）：bootstrap / login / logout /
-items 三个 / health，加登录页与首页两个页面。
+已实现（§8.1 端点表的 1/2/3/4/5/6/28/31 号）：bootstrap / login / logout /
+items 三个 / health / alerts，加登录页与首页两个页面。
 其余端点在后续轮次，这里不占位、不留 `pass`——没实现的路径就该 404。
 
 鉴权口径：除了白名单，一律要求有效 Cookie 会话。
 `/api/*` 未登录返回 401 JSON，页面路径未登录 303 跳登录页。
+
+## 告警节拍为什么装在 api 而不是 worker
+
+「worker 挂了」这条告警必须由 worker 之外的进程发现——检查者和被检查者是
+同一进程时，那条告警永远报不出来。api 是唯一不需要被自己监控的进程：
+它挂了的表观是「网页打不开」，比任何推送都直接（设计 §1.5）。
+装配细节见 `_start_alert_loop`。
 """
 
 from __future__ import annotations
 
+import logging
 import os
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from starlette.applications import Starlette
@@ -23,11 +33,18 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 
 from kb.store import accounts
+from kb.store import alerts as alerts_store
 from kb.store import items as items_store
 from kb.store.db import Pool
 
+from ..alerts import checks as alert_checks
+from ..alerts import config as alert_config
+from ..alerts import loop as alert_loop_mod
+from ..alerts import notify as alert_notify
+from ..backup import state as backup_state
 from ..media import persist as media_persist
 from . import ai as ai_api
+from . import alerts as alerts_api
 from . import auth, health, pages
 from . import items as items_api
 from . import media as media_api
@@ -101,6 +118,154 @@ def _validate_credentials(payload: dict) -> tuple[str, str]:
     return username, password
 
 
+log = logging.getLogger(__name__)
+
+#: 备份状态文件。与 `kb/backup/config.py::state_file_default()` 同一默认值；
+#: 这里不 import 那个函数是为了让「告警能不能装配」不依赖 `kb.backup.config`
+#: 的导入成功（它 import 了 `kb.media.config`，链路更长）。
+_BACKUP_STATE_FILE = "/backups/.backup-state.json"
+
+
+class PooledAlertStore:
+    """`kb.alerts.loop.AlertStore` 的 PG 实现：每条语句借一次池连接。
+
+    ## 为什么放在 api 层而不是 `kb/alerts/`
+
+    `layer_rules.toml` 把 `kb/alerts/` 登记为「不得 import `kb.store`」，
+    而写 `alerts` 表只能经 `kb/store/alerts.py`。两条规定合起来的结果就是：
+    **适配器必须住在这两层之外**，api 层是唯一既允许拿 `Pool` 又允许调
+    `alerts_store` 的地方（`write_sql_allowed_prefixes` 管的是 SQL 字面量，
+    `import_deny` 管的是 import，两者都满足）。
+
+    ## 每条语句一次 `with pool.connection()`
+
+    不持有长连接：节拍线程 5 分钟才动一次，持有一条连接等于白占池里的位置，
+    而 `Pool` 只有 5 条。每条语句借还的代价是一次 `queue.get_nowait`，
+    可以忽略。
+
+    ## 不在这里 try/except
+
+    失败要往上抛给 `kb.alerts.loop._record_one` / `_resolve_one` 处理——
+    它们决定了「落库失败时这一轮还能做什么」（继续发信、继续写状态文件）。
+    在这里吞掉会让那个决策点消失，而 `db_down` 正是需要它的时候。
+    """
+
+    def __init__(self, pool: Pool) -> None:
+        self._pool = pool
+
+    def record(
+        self,
+        *,
+        kind: str,
+        level: str,
+        message: str,
+        detail: dict[str, object],
+        first_seen_at: datetime,
+        notified: bool,
+    ) -> int:
+        with self._pool.connection() as conn:
+            return alerts_store.record(
+                conn,
+                kind=kind,
+                level=level,
+                message=message,
+                detail=detail,
+                first_seen_at=first_seen_at,
+                notified=notified,
+            )
+
+    def mark_notified(self, *, alert_id: int) -> int:
+        with self._pool.connection() as conn:
+            return alerts_store.mark_notified(conn, alert_id=alert_id)
+
+    def resolve(self, *, kind: str, at: datetime) -> int:
+        with self._pool.connection() as conn:
+            return alerts_store.resolve(conn, kind=kind, at=at)
+
+
+def _build_probes(pool: Pool, cfg: AppConfig) -> alert_checks.Probes:
+    """把外部能力绑成 `Probes`。**`kb/alerts/` 因此不需要 import `kb.store`**。
+
+    三个探针的取舍：
+
+    - `db_ok` / `worker_heartbeat_at`：直接复用 `health` 的同名函数。两处口径
+      必须一致，抄一份的话「网页说活着、告警说死了」只是时间问题。
+    - `disk_free_gb`：传 `cfg.media_root`。媒体目录是磁盘增长的主要来源，
+      量它的分区才有意义（`health.disk_free_gb` 会对不存在的路径往上找祖先）。
+    - `backup_state`：读 E-24 的状态文件并**投影成窄结构**
+      `BackupSnapshot`。不复用 `BackupState` 的理由写在 `checks.py`：它带
+      `attempts_date` 等调度专用字段，告警层不该依赖它们。
+
+    `backup_state` 读不到文件时由 `kb.backup.state.load_state` 退回空状态
+    （`consecutive_failures=0`、`last_success=None`），于是
+    `backup_failed` 不报、`backup_stale` 报 crit——「从未成功备份过」
+    正是「状态文件不见了」的正确解读。
+    """
+    backup_state_path = Path(
+        os.environ.get("KB_BACKUP_STATE_FILE", "").strip() or _BACKUP_STATE_FILE
+    )
+
+    def _snapshot() -> alert_checks.BackupSnapshot:
+        raw = backup_state.load_state(backup_state_path)
+        return alert_checks.BackupSnapshot(
+            last_success=raw.success_at(),
+            consecutive_failures=raw.consecutive_failures,
+            last_error=raw.last_error,
+            last_snapshot=raw.last_snapshot,
+        )
+
+    return alert_checks.Probes(
+        db_ok=lambda: health.db_ok(pool),
+        meili_ok=lambda: health.meili_ok(cfg.meili_url),
+        disk_free_gb=lambda: health.disk_free_gb(cfg.media_root),
+        worker_heartbeat_at=lambda: health.worker_heartbeat_at(pool),
+        backup_state=_snapshot,
+        now=lambda: datetime.now(timezone.utc),
+    )
+
+
+def _start_alert_loop(
+    pool: Pool, cfg: AppConfig, stop: threading.Event
+) -> threading.Thread | None:
+    """按配置启动告警节拍线程，返回线程（未启用时 `None`）。
+
+    ## 三层「不阻止 api 起来」
+
+    1. `KB_ALERT_ENABLED=0` → 不启动（临时检修时不想被邮件打扰）。
+    2. `smtp_config()` 返回 `None` → 仍然启动，`NullNotifier` 顶上。
+       **这是主路径之一，不是异常分支**：没有渠道时告警照样落库、进日志、
+       在首页亮红条（设计 §1.3）。
+    3. 装配本身抛异常 → 记 ERROR 并继续起服务。告警是附加能力，
+       它坏掉不该让用户连网页都打不开。
+
+    `daemon=True`：api 退出时线程跟着走，不需要一个「等线程结束」的握手。
+    硬停一个正在 `stop.wait()` 的线程是安全的——`wait` 是唯一的阻塞点，
+    而 `run_once` 的每一步都已 try/except 兜底。
+    """
+    if not alert_config.alert_enabled():
+        log.info("告警节拍未启动：KB_ALERT_ENABLED=0")
+        return None
+    try:
+        notifier = alert_notify.build_notifier(alert_config.smtp_config())
+        probes = _build_probes(pool, cfg)
+        thread = threading.Thread(
+            target=alert_loop_mod.alert_loop,
+            args=(PooledAlertStore(pool), probes, notifier, stop),
+            name="kb-alert-loop",
+            daemon=True,
+        )
+        thread.start()
+        if alert_notify.is_null(notifier):
+            log.info(
+                "告警节拍已启动（降级模式：未配置 SMTP，"
+                "告警仍写库 + 日志 + 首页红条 + GET /api/alerts）"
+            )
+        return thread
+    except Exception:  # noqa: BLE001 告警装配失败不该阻止 api 提供网页
+        log.exception("告警节拍装配失败，api 继续运行（告警功能不可用）")
+        return None
+
+
 def create_app(pool: Pool, config: AppConfig | None = None) -> Starlette:
     cfg = config or AppConfig.from_env()
 
@@ -118,7 +283,15 @@ def create_app(pool: Pool, config: AppConfig | None = None) -> Starlette:
             media_persist.clean_incoming(cfg.media_root)
         except Exception:  # noqa: BLE001 启动清理失败不影响服务可用性
             pass
+        # 告警节拍（E-23）。**在 lifespan 启动而不是模块顶层**：模块顶层启动时
+        # 测试里每一次 `create_app` 都会起一个线程，跑到用例结束后还在
+        # `stop.wait()`，而 `pool` 已经被 `close_all()` 关掉——那些线程会在下一次
+        # tick 上抛「连接已关闭」，测试输出里全是噪声。
+        alert_stop = threading.Event()
+        _start_alert_loop(pool, cfg, alert_stop)
         yield
+        # 先让节拍停下再关池：反过来的话那一轮 tick 可能正在 `pool.connection()`。
+        alert_stop.set()
         pool.close_all()
 
     async def login_page(request: Request) -> Response:
@@ -211,6 +384,10 @@ def create_app(pool: Pool, config: AppConfig | None = None) -> Starlette:
         Route("/", home),
         Route("/login", login_page),
         Route("/api/health", api_health),
+        # 告警历史（E-23）。**刻意不加入 PUBLIC_PATHS**：`message` 里写着
+        # 「数据库连不上」「磁盘剩 12.4 GB」这类基础设施细节，未登录不该看到。
+        # 不在白名单里即自动走会话中间件，未登录 401（T04 判据 4）。
+        Route("/api/alerts", alerts_api.list_recent(pool)),
         # AI 用量（D15/D18）。**刻意不加入 PUBLIC_PATHS**：不在白名单里即自动
         # 走会话中间件，未登录返回 401 而不是 200 空对象——用量属敏感信息。
         Route("/api/ai/usage", ai_api.usage(pool)),
