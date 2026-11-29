@@ -417,7 +417,12 @@ def test_首页有提交框与状态徽标():
     assert r["status"] == 200
     html = r["text"]
     assert "存起来" in html
-    assert "粘贴链接或一段文字" in html
+    # M1-03 把提交框从「只收链接/文字」扩成「也收截图」，所以占位符里多了
+    # 「截图」与拖拽的说明，断言跟着放宽成「仍以粘贴链接开头」+「提到了截图」。
+    # 被测的性质没变：这一页有提交框，且它现在的三种入口都写在用户看得见的地方
+    # ——占位符里不提「能粘截图」，用户就不会去试。
+    assert "粘贴链接" in html
+    assert "截图" in html
     assert "待处理" in html
     assert "一条标题" in html
 

@@ -948,3 +948,105 @@ def test_persist不import外部库也不import_store(tmp_path):
             banned.append(node.module)
     # `kb.media.*` 是相对 import（level>0），所以上面只抓 `kb.store` 这类绝对 import
     assert not banned, f"persist 层不该 import 这些：{banned}"
+
+
+# ── M1-03：下载路径与上传路径共用同一段尾部 ──────────────────
+#
+# 抽出 `persist.encode_bytes` 时最怕的一件事是「两条路径各留一份实现」。
+# 那样两边都不会报错，只是慢慢漂移：某天上传的 mime 规则改了，下载的没改，
+# 表现是「有的图能存有的不能」。所以下面三条用例从三个角度钉住「只有一份」：
+#
+#   1. 行为等价：同字节，两种 profile 走出来的六元组（payload / mime / ext /
+#      sha256 / 宽 / 高）**逐项相同**，且与 `store_media` 落出来的 StoredBlob 一致
+#   2. 结构：`_one` 的源码里必须出现对 `store_bytes` 的调用
+#   3. 结构：写盘只经 `write_bytes`（旧的私有 `_write` 已不存在）
+
+
+def test_两种profile对同一份字节给出相同结果(tmp_path):
+    """行为等价的判据：payload / mime / ext / sha256 / 宽 / 高逐项相同。
+
+    共用的是 `encode_bytes`（`store_bytes` 只是它加写盘，且没有 `profile`）。
+    两种 profile 的差别只在**编码方法**（`normalize` vs `rewrite`），所以用一个
+    「两个方法返回同样东西」的假编码器，两条路的产出就必须逐项相等。
+    这条红了说明共用段被复制成了两份。
+    """
+    import hashlib
+
+    from kb.media.persist import encode_bytes
+
+    class _BothEncoder:
+        def normalize(self, data, *, long_side, max_bytes):
+            return data, 640, 480
+
+        def rewrite(self, data, *, long_side, max_bytes, max_pixels):
+            return data, "image/png", 640, 480
+
+    download = _run(
+        [_spec()],
+        downloader=FakeDownloader({"cdn.example": _ok()}),
+        tmp_path=tmp_path,
+        encoder=_BothEncoder(),
+    ).stored[0]
+
+    def _six(profile: str) -> tuple:
+        return encode_bytes(
+            PNG,
+            role="cover",
+            declared_mime="image/png",
+            encoder=_BothEncoder(),
+            profile=profile,
+        )
+
+    assert _six("download") == _six("upload")
+
+    payload, mime, ext, digest, width, height = _six("download")
+    assert payload == PNG
+    assert digest == hashlib.sha256(PNG).hexdigest()
+    # 与「下载路径落出来的那一条」逐项对齐：同一段代码给出的东西必然一致
+    assert download.storage_key == layout.storage_key(7, digest, ext)
+    assert download.mime == mime
+    assert download.sha256 == digest
+    assert (download.width, download.height) == (width, height)
+    assert download.size_bytes == len(payload)
+
+
+def test_one的源码里调的是store_bytes():
+    """结构断言：`_one` 不许自己再写一遍「编码 → key → 写盘」。
+
+    为什么同时需要结构断言：行为等价那条在「两份实现恰好写得一样」时也会绿，
+    而那种状态正是下一次改一处漏一处的起点。
+
+    ⚠️ 用「读文件 + `ast` 找函数节点」而不是 `inspect.getsource(_one)`：
+    `getsource` 走 `linecache`，它按行号读文件。一旦有人在用例跑着的时候
+    reshape 这个文件（编辑器保存、格式化钩子），行号就对不上，报
+    `FileNotFoundError` / 截到别的函数——本文件第一次跑全量时就撞上了。
+    """
+    import ast
+
+    from kb.media import persist
+
+    path = Path(persist.__file__)
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    functions = {
+        node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
+    }
+    assert "_one" in functions, f"persist 里没有 _one：{sorted(functions)}"
+
+    called = {
+        node.func.id
+        for node in ast.walk(functions["_one"])
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert "store_bytes" in called, f"_one 没有调 store_bytes，只调了 {called}"
+
+
+def test_写盘只有一份实现():
+    """`write_bytes` 是唯一的写盘实现（公开版），私有的 `_write` 已随重构消失。
+
+    两个实现并存时，「已存在就跳过」这类口径会在其中一份上先失效，
+    而失效的一侧不会有任何报错——只是文件被重写、mtime 变了、幂等破了。
+    """
+    from kb.media import persist
+
+    assert hasattr(persist, "write_bytes")
+    assert not hasattr(persist, "_write"), "旧的私有 _write 还在，写盘有两份实现"
