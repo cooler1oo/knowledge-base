@@ -898,12 +898,27 @@ def test_清掉同名但pid已不存在的目录(
 
 
 def test_pid_alive非POSIX恒返回真(monkeypatch: pytest.MonkeyPatch) -> None:
-    """**Windows 上 `os.kill(pid, 0)` 会真的杀掉那个进程**（它把 0 当成
-    `TerminateProcess` 的退出码）。
+    """**非 POSIX 平台上一律返回 `True`，而且不碰 `os.kill`。**
 
-    这条用例守的是那个平台事实：`_POSIX_GROUPS=False` 时 `_pid_alive` 必须直接返回
-    `True`，**不去碰 `os.kill`**。写成「碰一下看看抛不抛」在开发机上就等于
-    「探测一次杀一个」。
+    这条守的是个**故意的保守**，不是逻辑错误——两种东西长得一样，所以必须
+    docstring 里写清、用例里钉住（architect 就曾经把这条当成 bug 报上来过）。
+
+    ## 为什么非 POSIX 不用 `os.kill(pid, 0)` 探测
+
+    Windows 上 `os.kill` 走 `TerminateProcess`，`sig` 参数被当成**退出码**。
+    本机实测（Python 3.13.12）：
+
+    - `kill(无效pid, 0)` → `OSError [WinError 87] errno=22`，进程没被碰
+    - `kill(有效pid, 0)` → 不抛，进程**仍活着**（0 不是合法退出码）
+    - `kill(有效pid, 9)` → **真的杀掉**，`wait()` 得到退出码 9
+
+    所以 `kill(pid, 0)` 在 Windows 上**当下是安全的**，但安全的原因是
+    「0 恰好不是合法退出码」——这是巧合，不是契约。`reap_orphans()` 读到的 pid
+    可能确实对应一个正在渲染的 chromium，一旦这个巧合失效就是「探测一次杀一个」。
+    一个靠巧合才安全的调用不该出现在这条路径上。
+
+    保守返回 `True` 的代价是「多留一个临时目录」；误杀的代价是「杀掉正在跑的
+    渲染进程」。选可恢复的那一侧。
 
     断言方式：装一个会记账的假 `os.kill`，验它**一次都没被调**。
     """
@@ -913,6 +928,51 @@ def test_pid_alive非POSIX恒返回真(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert headless._pid_alive(999_999) is True  # noqa: SLF001
     assert calls == [], f"非 POSIX 平台不该调 os.kill，实际调了 {calls}"
+
+
+def test_pid_alive_posix分支按errno判存活(monkeypatch: pytest.MonkeyPatch) -> None:
+    """判据：POSIX 分支的三个 errno 各自的结果。
+
+    ## 这条为什么必须打桩而不是造真 pid
+
+    真实场景里造不出「一个存在但不属于我的进程」（要换用户），
+    「不存在的 pid」在不同内核上抛的 errno 也可能不同。而这条判据要验的正是
+    **errno → 布尔**这个映射，所以直接喂三种异常最准确，两平台都能跑。
+
+    ## 三行的依据
+
+    | errno | 异常 | 返回 | 为什么 |
+    |---|---|---|---|
+    | `ESRCH` | `ProcessLookupError` | `False` | POSIX 的「进程不存在」，这是孤儿清理的正常输入 |
+    | `EPERM` | `PermissionError` | `True` | 进程存在但不属于我——存在就是活着 |
+    | 其余 | `OSError` | `True` | 判不出来就保守 |
+
+    ⚠️ 顺带钉住一件事：**Windows 的 `EINVAL(22)` 走不到这里**——非 POSIX 在
+    函数开头就 `return True` 了。所以「EINVAL 要当成死了」这个修法不适用本实现，
+    适用的是「非 POSIX 根本不探测」。
+    """
+    monkeypatch.setattr(headless, "_POSIX_GROUPS", True)
+    pid = 424_242
+
+    def raising(exc: BaseException):  # type: ignore[no-untyped-def]
+        def fake_kill(_pid: int, _sig: int) -> None:
+            raise exc
+
+        return fake_kill
+
+    monkeypatch.setitem(os.__dict__, "kill", raising(ProcessLookupError(3, "no such")))
+    assert headless._pid_alive(pid) is False, (
+        "ProcessLookupError 应判死（孤儿清理的正常输入）"
+    )  # noqa: SLF001
+
+    monkeypatch.setitem(os.__dict__, "kill", raising(PermissionError(1, "not mine")))
+    assert headless._pid_alive(pid) is True, "PermissionError 说明进程存在，应判活"  # noqa: SLF001
+
+    monkeypatch.setitem(os.__dict__, "kill", raising(OSError(5, "i/o")))
+    assert headless._pid_alive(pid) is True, "其余 errno 判不出来，应保守判活"  # noqa: SLF001
+
+    monkeypatch.setitem(os.__dict__, "kill", lambda _pid, _sig: None)
+    assert headless._pid_alive(pid) is True, "不抛就是不活，应判活"  # noqa: SLF001
 
 
 def test_不动自己正在用的目录(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

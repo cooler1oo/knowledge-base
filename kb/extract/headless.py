@@ -466,32 +466,58 @@ def _pid_alive(pid: int) -> bool:
 
     ## ⚠️ 只在 POSIX 上用 `os.kill(pid, 0)`
 
-    Windows 上 `os.kill` 的语义**完全不同**：它只接受 `CTRL_C_EVENT` /
-    `CTRL_BREAK_EVENT`，**其余任何值（含 0）都会被当成 `TerminateProcess` 的退出码**
-    ——也就是说 `os.kill(pid, 0)` 在 Windows 上会**真的把那个进程杀掉**。
+    Windows 上 `os.kill` **不是发信号**，它直接走 `TerminateProcess`，而且
+    `sig` 参数被当成**退出码**而不是信号编号。三组实测（Windows，Python 3.13.12）：
 
-    这条不是理论风险：本函数的作用是「判断要不要删别人的 profile 目录」，而它
-    第一步就是拿 pid 问一句「你还活着吗」。在 Windows 上写成 `os.kill(pid, 0)`
-    等于「问一句就把人杀了」。所以由 `_POSIX_GROUPS` 分流，非 POSIX 一律保守返回
-    `True`（宁可多留一个目录，绝不误杀）。
+    ```
+    os.kill(无效pid, 0)   -> OSError [WinError 87] errno=22 (EINVAL)，进程没被碰
+    os.kill(有效pid, 0)   -> 不抛，进程**仍然活着**（0 不是 TerminateProcess 的有效退出码）
+    os.kill(有效pid, 9)   -> 不抛，进程**被杀**，wait() 得到退出码 9（不是 POSIX 的 -9）
+    ```
 
-    `PermissionError` 说明进程存在但不属于我们——仍算「活着」，保守处理。
+    所以要按 sig 分开说，**不能一句话概括**：
+
+    | 调用 | Windows 上会发生什么 |
+    |---|---|
+    | `kill(pid, 0)`，pid 无效 | 抛 `EINVAL`。安全，只是"探测"失败 |
+    | `kill(pid, 0)`，pid 有效 | **不杀**（本机实测：连调三次 `poll()` 仍是 `None`）。与 POSIX 的「探测」语义碰巧一致 |
+    | `kill(pid, 非0)`，pid 有效 | **真的杀掉**，且退出码就是那个数 |
+
+    也就是说 `kill(pid, 0)` 在 Windows 上**恰好安全**，但它安全的原因是
+    「0 不是合法退出码」，**不是**「Windows 支持探测」——这是巧合，不是契约。
+
+    ## 那为什么还是在非 POSIX 上一律返回 `True`
+
+    留给 `reap_orphans()` 用的是「这个 pid 还活着吗」。改调 `kill(pid, 0)`
+    虽然当下安全，但**语义靠巧合**：CPython 或 Windows 哪天把 0 当成
+    `TerminateProcess` 的合法退出码，这行就变成「探测一次杀一个」，
+    而它杀的可能是一个正在渲染的 chromium。**一个靠巧合才安全的调用，不该
+    出现在这条路径上。**
+
+    保守返回 `True` 的代价是「多留一个临时目录」，误杀的代价是「杀掉正在跑的
+    渲染进程」。**永远选可恢复的那一侧。**
+
+    `PermissionError` 说明进程存在但不属于我们——仍算「活着」，同一个理由。
     """
     if pid == os.getpid():
         # 自己一定活着。走到这里说明有别的进程用了同一个 pid——只可能是 pid
         # 回绕，那时保护自己更重要。
         return True
     if not _POSIX_GROUPS:
-        # 非 POSIX：没有可靠的「只探测不发信号」的接口（见 docstring 的 ⚠️）。
+        # 非 POSIX：不冒「靠巧合才安全」的险（见 docstring）。
         # 保守返回 True → `reap_orphans()` 不删它的目录。
         return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
+        # POSIX 的「进程不存在」。这是常态：孤儿进程早就退了。
         return False
     except PermissionError:
+        # 存在，但不属于本用户。EPERM 在 Linux 上就是「活着」的证据。
         return True
     except OSError:
+        # 其余 errno 一律保守。注意这里**不会**收到 Windows 的 EINVAL——
+        # 非 POSIX 在函数开头就 return 了，走不到这一行。
         return True
     return True
 
