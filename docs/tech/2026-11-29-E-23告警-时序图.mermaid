@@ -1,0 +1,131 @@
+%% 图一：一个正常检查周期（含去重与抑制）
+%% 图二：db_down 的自指分支（PG 挂了写不进 PG）
+%% 图三：恢复（firing → ok）
+%% 图四：无通知渠道的降级路径
+
+sequenceDiagram
+    autonumber
+    participant TH as alert_loop 节拍线程
+    participant CFG as kb/alerts/config.py
+    participant CH as checks.produce
+    participant PO as policy.decide
+    participant SF as 状态文件 JSON
+    participant ST as kb/store/alerts.py
+    participant DB as Postgres
+    participant NT as Notifier
+    participant API as /api/health 与首页
+
+    rect rgb(240, 248, 255)
+    Note over TH,API: 图一 · 正常周期（每 300 秒一次）
+    TH->>TH: stop.wait(300) 返回 False
+    TH->>TH: now = datetime.now(timezone.utc)
+    TH->>CH: produce(probes)
+    CH->>DB: db_ok() → select 1
+    DB-->>CH: True
+    CH->>DB: worker_heartbeat_at() → settings
+    DB-->>CH: 2026-11-29T11:58:02Z（2 分钟前）
+    CH->>CH: backup_state() → 读 /backups/.backup-state.json
+    CH->>CH: disk_free_gb() → statvfs
+    CH->>CH: meili_ok() → GET /health
+    CH-->>TH: findings = []（全部正常）
+    TH->>PO: decide([], state, now)
+    PO-->>TH: Decision(notify=[], resolve=[], silent=[])
+    TH->>SF: load_state()（本次无需 save）
+    Note over TH,SF: 全绿时不做任何写操作——<br/>288 次/天都写盘会把闪存无意义地磨掉
+    end
+
+    rect rgb(255, 245, 238)
+    Note over TH,API: 图一续 · 发现异常、首次通知、抑制
+    TH->>CH: produce(probes) → meili_ok() = False
+    CH-->>TH: [Finding(MEILI_DOWN, WARN, "搜索服务不可用：/health 未返回 available")]
+    TH->>PO: decide(findings, state, now)
+    PO->>PO: item_state = state.items.get("meili_down") → None
+    PO->>PO: 从未通知过 → 不在抑制窗口
+    PO-->>TH: Decision(notify=[meili_down], resolve=[], silent=[])
+    TH->>ST: record(kind=meili_down, level=warn, first_seen_at=now, notified=False)
+    ST->>DB: insert into alerts (...) values (...) returning id
+    DB-->>ST: id=1
+    ST-->>TH: 1
+    TH->>NT: send(finding, now)
+    NT-->>TH: True（SMTP_ACCEPTED）
+    TH->>ST: 回填 notified=true（id=1）
+    TH->>SF: save_state(AlertState{meili_down: ItemState(notified_at=now, first_seen_at=now)})
+    Note over TH,SF: 一次原子写整个 AlertState：<br/>每条写一次时第 3 条写失败会让前 2 条状态与第 3 条不一致
+
+    Note over TH,API: ── 5 分钟后，Meili 仍未起 ──
+    TH->>CH: produce(probes) → 仍是 MEILI_DOWN
+    TH->>PO: decide(findings, state, now+5min)
+    PO->>PO: now − notified_at = 5min < 24h（warn 的重复间隔）
+    PO-->>TH: Decision(notify=[], silent=[(meili_down, "距上次通知 5 分钟，warn 每 1440 分钟重发")])
+    TH->>TH: log.debug("静默：%s", 原因)
+    Note over TH,DB: 不写表、不发信。持续 3 小时 → 只产生 1 行 alerts、1 封邮件
+
+    Note over TH,API: ── 距首次通知满 24 小时，仍未起 ──
+    TH->>PO: decide(findings, state, now+24h)
+    PO-->>TH: Decision(notify=[meili_down], ...)
+    TH->>ST: record(first_seen_at = 沿用原值，不覆盖)
+    ST->>DB: insert ...（first_seen_at 仍是 24 小时前那一刻）
+    TH->>NT: send(finding, now)
+    TH->>SF: save_state(notified_at 更新)
+    end
+
+    rect rgb(255, 240, 240)
+    Note over TH,DB: 图二 · db_down 自指分支（PG 挂了写不进 PG）
+    TH->>CH: produce(probes)
+    CH->>DB: db_ok() → select 1 抛异常
+    DB--xCH: 连接失败
+    CH-->>TH: [Finding(DB_DOWN, CRIT, "数据库连不上：select 1 失败")]
+    Note over CH: **跨项门控**：db_ok=False 时只产出 db_down 一项。<br/>worker 心跳存在 settings 表里，库连不上就读不到心跳，<br/>不门控则 worker_down 必然误报——一个原因两条告警，第二条是假的
+    TH->>PO: decide([db_down], state, now)
+    PO-->>TH: Decision(notify=[db_down], ...)
+    TH->>ST: record(db_down, ...)
+    ST->>DB: insert into alerts ...
+    DB--xST: 连接失败（**预期**：这就是 db_down 的含义）
+    ST-->>TH: 抛异常 → 由 loop 逐项 try/except 捕获，进 CycleReport.errors
+    TH->>NT: send(finding, now) ⟵ **仍然发信**
+    NT-->>TH: True
+    TH->>SF: save_state() ⟵ **仍然写本地文件**
+    Note over TH,SF: 这就是抑制状态不能存 PG 的全部理由：<br/>状态在表里时，db_down 每 5 分钟都判定「查不到上次通知」→<br/>每 5 分钟一封邮件 → 一天 288 封。
+    Note over TH,DB: 结果：邮箱与日志里有这条告警，alerts 表里永远没有这一行。<br/>这是物理事实，不是缺陷——PG 挂了写不进 PG。
+    end
+
+    rect rgb(240, 255, 240)
+    Note over TH,API: 图三 · 恢复（firing → ok）
+    TH->>CH: produce(probes) → meili_ok() = True
+    CH-->>TH: []（该 kind 不再出现）
+    TH->>PO: decide([], state, now)
+    PO->>PO: state.items["meili_down"].notified_at 非 None → 之前真的通知过
+    PO-->>TH: Decision(notify=[], resolve=[meili_down], silent=[])
+    TH->>NT: send(已恢复通知, now)
+    NT-->>TH: True
+    TH->>ST: resolve(kind=meili_down, at=now)
+    ST->>DB: update alerts set resolved_at = :at<br/>where kind = 'meili_down' and resolved_at is null
+    DB-->>ST: 1（受影响行数）
+    TH->>SF: save_state(清掉 notified_at 与 first_seen_at)
+    API->>ST: count_open()
+    ST->>DB: select count(*), min(level) from alerts where resolved_at is null
+    DB-->>ST: 0, null
+    API-->>API: 首页横幅消失
+    Note over PO,NT: 若该 kind 是 info 级（本轮没有），它从未通知过：<br/>仍要 update resolved_at，但**不发**恢复通知——<br/>「已恢复」对一件从未告知的事没有意义
+    end
+
+    rect rgb(248, 248, 248)
+    Note over TH,API: 图四 · 无通知渠道（降级路径）
+    TH->>CFG: smtp_config()
+    CFG->>CFG: KB_ALERT_SMTP_HOST 未设，或 KB_ALERT_CHANNEL=none
+    CFG-->>TH: None
+    TH->>NT: 构造 NullNotifier
+    TH->>CH: produce(probes) → disk_free_gb() = 12.4
+    CH-->>TH: [Finding(DISK_LOW, WARN, "磁盘剩余 12.4 GB，低于 15 GB")]
+    TH->>PO: decide(...) → notify=[disk_low]
+    TH->>ST: record(..., notified=False)
+    ST->>DB: insert 成功 ⟵ **落库不受影响**
+    TH->>NT: send(finding)
+    NT-->>TH: False（不抛异常）
+    TH->>TH: log.warning("告警未能推送：未配置通知渠道")
+    TH->>SF: save_state()
+    API->>ST: count_open()
+    ST-->>API: 1, "warn"
+    API-->>API: 首页红色横幅 + /api/health 的 alertsOpen=1, alertsWorst="warn"
+    Note over TH,API: 用户怎么知道：打开网页就看到红条，或 GET /api/alerts。<br/>**没有渠道不等于不告警**——这是本设计的一条硬约束：<br/>功能在没配渠道时不能等于不存在
+    end

@@ -1,0 +1,210 @@
+classDiagram
+    direction LR
+
+    %% ── 纯逻辑层（kb/alerts/，不得 import kb.store / kb.api）──
+    class Checks {
+        <<module>>
+        +produce(probes: Probes) list~Finding~
+        +_db_down(probes) Optional[Finding]
+        +_worker_down(probes) Optional[Finding]
+        +_backup_failed(probes) Optional[Finding]
+        +_backup_stale(probes) Optional[Finding]
+        +_disk_low(probes) Optional[Finding]
+        +_meili_down(probes) Optional[Finding]
+    }
+
+    class Policy {
+        <<module>>
+        +apply_gates(findings) list~Finding~
+        +decide(findings, state, now) Decision
+        +repeat_interval(level) timedelta
+        +is_suppressed(item_state, level, now) bool
+    }
+
+    class Config {
+        <<module>>
+        +ALERT_ENABLED bool
+        +TICK_SECONDS float = 300.0
+        +WORKER_STALE_MINUTES int = 15
+        +DISK_WARN_GB float = 15.0
+        +DISK_CRIT_GB float = 5.0
+        +BACKUP_STALE_HOURS int = 48
+        +BACKUP_FAILED_CRIT_AFTER int = 2
+        +REPEAT_INTERVAL dict
+        +smtp_config() Optional[SmtpConfig]
+        +state_file_default() Path
+        +smtp_passfile() Path
+    }
+
+    class StateFile {
+        <<module>>
+        +STATE_VERSION int = 1
+        +load_state(path) AlertState
+        +save_state(state, path) None
+    }
+
+    class Notify {
+        <<module + Protocol>>
+        +send(finding, now) bool
+    }
+    class SmtpNotifier {
+        +__init__(cfg: SmtpConfig)
+        +send(finding, now) bool
+        +_compose(finding) EmailMessage
+    }
+    class NullNotifier {
+        +send(finding, now) bool
+    }
+
+    class Loop {
+        <<module>>
+        +run_once(probes, store, notifier, state_path, now) CycleReport
+        +alert_loop(pool, cfg, stop) None
+    }
+
+    %% ── 数据承载 ──
+    class Level {
+        <<enumeration>>
+        INFO
+        WARN
+        CRIT
+    }
+    class Kind {
+        <<enumeration>>
+        DB_DOWN
+        WORKER_DOWN
+        BACKUP_FAILED
+        BACKUP_STALE
+        DISK_LOW
+        MEILI_DOWN
+    }
+    class Finding {
+        <<frozen dataclass>>
+        +kind Kind
+        +level Level
+        +message str
+        +detail dict
+    }
+    class Probes {
+        <<frozen dataclass>>
+        +db_ok Callable
+        +meili_ok Callable
+        +disk_free_gb Callable
+        +worker_heartbeat_at Callable
+        +backup_state Callable
+        +now Callable
+    }
+    class BackupSnapshot {
+        <<frozen dataclass>>
+        +last_success Optional[datetime]
+        +consecutive_failures int
+        +last_error Optional[str]
+        +last_snapshot Optional[str]
+    }
+    class ItemState {
+        <<frozen dataclass>>
+        +notified_at Optional[datetime]
+        +first_seen_at Optional[datetime]
+        +last_level Optional[Level]
+    }
+    class AlertState {
+        <<frozen dataclass>>
+        +version int
+        +items dict
+        +extra dict
+    }
+    class Decision {
+        <<frozen dataclass>>
+        +notify list~Finding~
+        +resolve list~Kind~
+        +silent list~tuple~
+    }
+    class CycleReport {
+        <<frozen dataclass>>
+        +findings list
+        +decision Decision
+        +recorded int
+        +notified int
+        +errors list~str~
+    }
+    class SmtpConfig {
+        <<frozen dataclass>>
+        +host str
+        +port int
+        +user str
+        +password str
+        +to str
+        +use_ssl bool
+    }
+
+    %% ── store 层：唯一写库处（kb/store/alerts.py）──
+    class AlertsStore {
+        <<module>>
+        +record(conn, kind, level, message, detail, first_seen_at, notified) int
+        +resolve(conn, kind, at) int
+        +list_recent(conn, limit, before_id, kind) list
+        +count_open(conn) tuple
+        +count_by_kind(conn) dict
+    }
+
+    %% ── api 层：装配与出口 ──
+    class HealthApi {
+        <<module>>
+        +db_ok(pool) bool
+        +meili_ok(base_url) bool
+        +worker_heartbeat_at(pool) Optional[datetime]
+        +disk_free_gb(path) float
+        +check(pool, meili_url, media_root) dict
+    }
+    class AlertsApi {
+        <<module>>
+        +list_recent(pool) Callable
+    }
+    class AppLifecycle {
+        <<kb/api/app.py>>
+        +lifespan(app) AsyncIterator
+        +_build_probes(pool, cfg) Probes
+        +_build_notifier(cfg) Notify
+    }
+    class BackupStateReader {
+        <<kb/backup/state.py 既有>>
+        +load_state(path) BackupState
+    }
+
+    Checks ..> Finding : 产出
+    Checks ..> Probes : 依赖注入
+    Checks ..> Kind
+    Checks ..> Level
+    Probes ..> BackupSnapshot : 投影
+    BackupStateReader ..> BackupSnapshot : 转成窄结构
+
+    Policy ..> Finding : 读
+    Policy ..> AlertState : 读
+    Policy ..> Decision : 产出
+    Policy ..> Config : repeat_interval
+
+    StateFile ..> AlertState
+    StateFile ..> ItemState
+
+    Loop ..> Checks : produce
+    Loop ..> Policy : decide
+    Loop ..> StateFile : load / save
+    Loop ..> Notify : send
+    Loop ..> AlertsStore : record / resolve
+    Loop ..> CycleReport
+
+    SmtpNotifier ..|> Notify
+    NullNotifier ..|> Notify
+    SmtpNotifier ..> SmtpConfig
+
+    AppLifecycle ..> Loop : 启动 alert_loop
+    AppLifecycle ..> Probes : 构造
+    AppLifecycle ..> Notify : 构造
+    AppLifecycle ..> HealthApi : 复用判据
+    AppLifecycle ..> BackupStateReader : 读状态文件
+    AlertsApi ..> AlertsStore : list_recent
+    HealthApi ..> AlertsStore : count_open
+
+    note for Policy "纯函数：输入 (findings, state, now)，输出 Decision。不读盘不写盘，测试给三个值就能断言。"
+    note for StateFile "必须是本地 JSON 而不是 PG 表：PG 挂了正是要告警的头号场景，抑制状态存在库里时 db_down 会每 5 分钟发一封邮件。"
+    note for NullNotifier "一等实现，不是异常分支。没有 SMTP 配置时它保证告警仍然落库、仍然在首页可见。"
