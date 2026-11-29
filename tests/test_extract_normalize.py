@@ -404,3 +404,72 @@ def test_domain_www之后为空时返回None():
     from kb.extract.normalize import domain_of
 
     assert domain_of("http://www./x") is None
+
+
+# ── 正文长度上限（M2-02 T03）──────────────────────────────────
+
+
+def test_超长正文被截到上限():
+    """`items.content_text` 是 `text` 列，**没有长度约束**，而抓取层收的是第三方
+    字节。一个 20 MB 的表格页能抽出上百万字符，直接落库会让列表页与检索索引
+    都被拖慢。上限只能落在抓取层——store 层不该知道「多少字算合理」。
+    """
+    from kb.extract.normalize import MAX_CONTENT_CHARS, clip_content
+
+    long_text = "正" * (MAX_CONTENT_CHARS + 12345)
+
+    clipped = clip_content(long_text)
+
+    assert len(clipped) <= MAX_CONTENT_CHARS, "上限没生效"
+    assert clipped.startswith("正"), "截断把开头也吃了"
+
+
+def test_未超上限的正文一个字符都不动():
+    """截断只在超限时发生。给短正文加省略号会让每一篇都看起来被切过。"""
+    from kb.extract.normalize import clip_content
+
+    text = "这是一段正常长度的正文。" * 10
+
+    assert clip_content(text) == text
+
+
+def test_截断点在换行处而不是切半句话():
+    """截断结果会进沉浸阅读视图。切在句子中间，读者看到的是半句。"""
+    from kb.extract.normalize import clip_content
+
+    # 每 100 字一个段落，共 6000 段；上限 500 字符时必然落在段落边界上
+    text = "\n".join("段" * 100 for _ in range(6000))
+
+    clipped = clip_content(text, limit=500)
+
+    assert clipped.endswith("段"), f"切在了半句话里：{clipped[-20:]!r}"
+    assert "\n" not in clipped[-1:]
+
+
+def test_没有换行可退时硬切且不返回空():
+    """回退必须有上限。不设上限时一篇没有换行的长文会一路退到 0。"""
+    from kb.extract.normalize import clip_content
+
+    clipped = clip_content("字" * 5000, limit=300)
+
+    assert 0 < len(clipped) <= 300
+
+
+def test_normalize_payload_落库前就收口正文上限():
+    """上限必须落在 `normalize_payload` 里，而不是只在文章路线生效：
+    走 ParseHub 的视频/图文 `content` 同样来自第三方，同样可能超长。
+    """
+    from kb.extract.normalize import MAX_CONTENT_CHARS, normalize_payload
+
+    result = normalize_payload(
+        {
+            "type": "image",
+            "title": "标题",
+            "content": "正" * (MAX_CONTENT_CHARS + 100),
+            "raw_url": "https://www.douyin.com/x",
+            "platform": "抖音",
+            "media": [],
+        }
+    )
+
+    assert len(result.content_text) <= MAX_CONTENT_CHARS
