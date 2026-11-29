@@ -42,6 +42,10 @@ TABLES: tuple[str, ...] = (
     "sessions",
     "jobs",
     "schema_migrations",
+    # E-23 告警历史。**不加进这个元组时** `tests/test_migrate.py` 的
+    # `test_created_tables_are_within_whitelist` 会失败——那条用例正是为
+    # 「建了表却忘了登记」写的。
+    "alerts",
 )
 
 _BOOTSTRAP = """

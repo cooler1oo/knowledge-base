@@ -18,7 +18,7 @@
 ## 加一个新版本
 
 ```bash
-# 1. 新建下一个编号（现有最大 0004 → 0005）
+# 1. 新建下一个编号（现有最大 0005 → 0006）
 touch kb/store/migrations/0005_add_xxx.sql
 # 2. 写完跑本地检查
 python -m pytest tests/test_migrate.py -q
