@@ -4,8 +4,10 @@
 的六件事，并补上他没覆盖的对抗面。所以：
 
 * 不 import `tests/test_*.py` 里的辅助函数（那些是**他的**夹具，可能照着实现抄）；
-* 「无快照行与改动前逐字相同」这条用 `git show HEAD:kb/api/pages.py` 取**真正的
-  旧实现**在进程里执行，与新实现逐字节比对——不用他抄的字面量；
+* 「无快照行与改动前逐字相同」这条用 `git show <_BASELINE_COMMIT>:kb/api/pages.py`
+  取**真正的旧实现**在进程里执行，与新实现逐字节比对——不用他抄的字面量。
+  **基线是钉死的提交号，不是 `HEAD`**：`HEAD` 会随本功能合并而移动，那样比对就
+  退化成「自己比自己」（见 `_BASELINE_COMMIT` 的注释）；
 * 对抗用例（解压炸弹 / 路径穿越 / 非 bytes 输入 / 闸门边界）全部构造**真实**
   输入，不 monkeypatch 被测常量（闸门边界那一组除外，见其 docstring 说明）。
 
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import gzip
+import inspect
 import json
 import re
 import subprocess
@@ -246,20 +249,31 @@ def _put_gzip(media_root: Path, payload: bytes, key: str = KEY) -> None:
 
 # ══════════════════════════════════════════════════════════════════════
 # 声称 1：「无快照的列表行输出与改动前逐字相同」
-#   独立做法：从 git HEAD 取出**真正的旧实现**在进程里执行，逐字节比对。
+#   独立做法：从**基线提交**取出真正的旧实现在进程里执行，逐字节比对。
+#   基线是固定的提交号（`_BASELINE_COMMIT`），不是 `HEAD`——理由见下一个常量。
 # ══════════════════════════════════════════════════════════════════════
 
-_PAGES_HEAD_MODULE = "kb.api._pages_at_head_qa"
+#: M2-08 之前的最后一个提交。**不要把这里改成 HEAD，也不要跟着功能提交去更新它。**
+#:
+#: 这组用例要的是「**改动前**那份实现」，而 HEAD 会随本功能合并而移动。用 HEAD
+#: 会让比对退化成「自己比自己」——2026-11-30 首次提交（`c100928` / `9cca3d0` /
+#: `36c6809`）之后，本文件三条用例当场变红，根因就是基线是移动的。
+#:
+#: 这个哈希只在「仓库历史被重写 / 这个提交被 gc 掉」时才会失效；那时该重挑一个
+#: 更早的基线提交，而**不是**改回 HEAD。
+_BASELINE_COMMIT = "a367d07"
+
+_PAGES_BASELINE_MODULE = "kb.api._pages_at_baseline_qa"
 
 
-def _load_pages_at_head() -> types.ModuleType:
-    """把 `git show HEAD:kb/api/pages.py` 的源码当模块执行，返回旧实现。
+def _pages_source_at_baseline() -> str:
+    """取基线提交里的 `kb/api/pages.py` 源码。取不到就 **fail**，不 skip。
 
-    不用字面量：字面量可能是照着新输出抄的（那正是「用同一份真相源自己验自己」）。
-    也不用 `git stash`：那会动工作区。
+    skip 等于静默失效：这条守卫的全部价值都在「真的拿到了旧实现」。拿不到时
+    安静的绿灯比红灯更危险。
     """
     result = subprocess.run(
-        ["git", "show", "HEAD:kb/api/pages.py"],
+        ["git", "show", f"{_BASELINE_COMMIT}:kb/api/pages.py"],
         capture_output=True,
         text=True,
         cwd=REPO_ROOT,
@@ -267,14 +281,30 @@ def _load_pages_at_head() -> types.ModuleType:
     )
     if result.returncode != 0:
         pytest.fail(
-            "取不到 HEAD 版本的 kb/api/pages.py，无法独立复验「逐字相同」：\n"
-            f"git rc={result.returncode}\n{result.stderr}"
+            f"取不到基线 {_BASELINE_COMMIT} 的 kb/api/pages.py，"
+            "无法独立复验「逐字相同」："
+            f"\ngit rc={result.returncode}\n{result.stderr}"
+            "\n若原因是仓库历史被重写，请重挑一个更早的基线提交（不要改回 HEAD）。"
         )
-    module = types.ModuleType(_PAGES_HEAD_MODULE)
+    return result.stdout
+
+
+def _load_pages_at_baseline() -> types.ModuleType:
+    """把**基线提交**的 `kb/api/pages.py` 当模块执行，返回改动前的实现。
+
+    不用字面量：字面量可能是照着新输出抄的（那正是「用同一份真相源自己验自己」）。
+    也不用 `git stash`：那会动工作区。
+
+    为什么钉死 `_BASELINE_COMMIT` 而不是 `HEAD`：见那个常量的注释。用 HEAD 时，
+    本功能一提交，`old` 与 `new` 就是同一份代码，比对与反向自证会一起错。
+    """
+    source = _pages_source_at_baseline()
+    module = types.ModuleType(_PAGES_BASELINE_MODULE)
     module.__package__ = "kb.api"  # 让 `from ..media import config` 解析到 kb.media
-    module.__file__ = "<git:HEAD:kb/api/pages.py>"
-    sys.modules[_PAGES_HEAD_MODULE] = module
-    exec(compile(result.stdout, module.__file__, "exec"), module.__dict__)
+    # `__file__` 也写 baseline：失败信息里出现 HEAD 会误导下一个人。
+    module.__file__ = f"<git:{_BASELINE_COMMIT}:kb/api/pages.py>"
+    sys.modules[_PAGES_BASELINE_MODULE] = module
+    exec(compile(source, module.__file__, "exec"), module.__dict__)
     return module
 
 
@@ -321,20 +351,22 @@ def _row_variants() -> list[ItemSummary]:
     return out
 
 
-def test_声称1_无快照行与HEAD版本逐字节相同():
-    """声称 1。旧实现从 git HEAD 取，新实现取当前工作区，**逐字节**比对。"""
-    head = _load_pages_at_head()
+def test_声称1_无快照行与基线版本逐字节相同():
+    """声称 1。旧实现取**基线提交**（`_BASELINE_COMMIT`），新实现取当前模块，
+    **逐字节**比对。"""
+    baseline = _load_pages_at_baseline()
 
     # 先自证「取到的确实是改前的实现」：旧版不可能含快照链接的任何痕迹。
-    sample = head._item_row(_row_variants()[0])
+    sample = baseline._item_row(_row_variants()[0])
     assert "kb-snap" not in sample, "取到的『旧实现』里已经有快照链接，比对无意义"
-    assert "has_snapshot" not in str(head._item_row.__code__.co_names)
+    assert "has_snapshot" not in str(baseline._item_row.__code__.co_names)
 
     for item in _row_variants():
-        old = head._item_row(item)
+        old = baseline._item_row(item)
         new = pages._item_row(item)
         assert new == old, (
-            f"无快照的行输出与 HEAD 不一致（item={item!r}）\n旧：{old!r}\n新：{new!r}"
+            f"无快照的行输出与基线 {_BASELINE_COMMIT} 不一致（item={item!r}）\n"
+            f"旧：{old!r}\n新：{new!r}"
         )
         assert new.encode() == old.encode(), "字节级也不一致"
 
@@ -342,10 +374,10 @@ def test_声称1_无快照行与HEAD版本逐字节相同():
 def test_声称1_旧实现本身不含快照分支而新实现有():
     """反向自证：同一组输入下，`has_snapshot=True` 时新旧**必须不同**。
 
-    如果两者都相同，说明比对的是同一个实现（比如 git HEAD 恰好已含本轮改动），
-    上面那条用例就是空断言。
+    如果两者都相同，说明比对的是同一个实现（基线取错了，取成了含本轮改动的
+    提交），上面那条用例就是空断言。这正是 2026-11-30 提交后真实发生过的事。
     """
-    head = _load_pages_at_head()
+    baseline = _load_pages_at_baseline()
     item = _row_variants()[0]
     with_snap = ItemSummary(
         id=item.id,
@@ -359,20 +391,19 @@ def test_声称1_旧实现本身不含快照分支而新实现有():
         has_snapshot=True,
     )
 
-    assert pages._item_row(with_snap) != head._item_row(with_snap)
+    assert pages._item_row(with_snap) != baseline._item_row(with_snap)
     assert 'class="kb-snap"' in pages._item_row(with_snap)
-    assert "kb-snap" not in head._item_row(with_snap)
+    assert "kb-snap" not in baseline._item_row(with_snap)
 
 
 def test_声称1_旧实现里没有快照链接的那一行代码():
-    """源码级复核：HEAD 版 `_item_row` 函数体里不出现 `kb-snap` / `has_snapshot`。"""
-    source = subprocess.run(
-        ["git", "show", "HEAD:kb/api/pages.py"],
-        capture_output=True,
-        text=True,
-        cwd=REPO_ROOT,
-        check=False,
-    ).stdout
+    """源码级复核：基线 `_item_row` 函数体里不出现 `kb-snap` / `has_snapshot`。
+
+    新实现那一侧用 `inspect.getsource(pages._item_row)` 取**已导入模块**的源码，
+    而不是再读一遍磁盘文件：读文件会在「工作区改过但没重新导入」时给出与运行中
+    的代码不一致的结论。
+    """
+    source = _pages_source_at_baseline()
     tree = ast.parse(source)
     func = next(
         node
@@ -380,23 +411,11 @@ def test_声称1_旧实现里没有快照链接的那一行代码():
         if isinstance(node, ast.FunctionDef) and node.name == "_item_row"
     )
     segment = ast.get_source_segment(source, func) or ""
-    assert segment, "抠不出 HEAD 版 _item_row 的源码段"
+    assert segment, f"抠不出基线 {_BASELINE_COMMIT} 版 _item_row 的源码段"
     assert "kb-snap" not in segment
     assert "has_snapshot" not in segment
     # 新版同一段必须真的有它 —— 两侧都不是空断言。
-    new_segment = (
-        ast.get_source_segment(
-            Path(pages.__file__).read_text(encoding="utf-8"),
-            next(
-                node
-                for node in ast.parse(
-                    Path(pages.__file__).read_text(encoding="utf-8")
-                ).body
-                if isinstance(node, ast.FunctionDef) and node.name == "_item_row"
-            ),
-        )
-        or ""
-    )
+    new_segment = inspect.getsource(pages._item_row)
     assert "kb-snap" in new_segment
     assert "has_snapshot" in new_segment
 
