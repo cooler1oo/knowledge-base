@@ -1,0 +1,99 @@
+sequenceDiagram
+    autonumber
+    participant W as worker<br/>loop.run_once
+    participant S as steps.run_fetch
+    participant R as router.extract
+    participant AF as article.ArticleFetcher
+    participant SN as media.snapshot
+    participant AT as store.attachments
+    participant IT as store.items
+    participant MS as media_stage.run
+    participant A as api.snapshot
+    participant P as api.pages
+
+    Note over W,MS: ── 阶段一：抓取与落库（本轮只插两个动作）──
+    W->>S: run_fetch(conn, item_id, job_id, extractor=…, media_stage=…)
+    S->>R: extractor(url) → asyncio.run
+    R->>AF: fetch(url)
+    alt 静态路径抽到正文
+        AF-->>R: ExtractOutcome(ok=True, data=ExtractResult(html=response.content))
+        Note over AF: 字节在这里就躺着了，零额外网络请求
+    else 渲染兜底成功
+        AF-->>R: ExtractOutcome(ok=True, data=ExtractResult(html=result.html))
+    else 失败（404 / 超时 / 正文过短 / 渲染失败）
+        AF-->>R: _failed(...) → data=None
+        Note over AF: **失败路径不填字节**，data 根本没有
+    end
+    R-->>S: ExtractOutcome
+
+    S->>S: kwargs = _outcome_to_kwargs(url, outcome)
+    Note over S: **字节不进 kwargs**：那个 dict 逐键枚举<br/>（ok/kind/title/content_text/platform/media/error），<br/>会被 apply_extract 写进 props jsonb
+    S->>S: html, outcome = _take_html(outcome)
+    Note over S: 取字节 + 把 outcome 换成 html=b'' 的副本，<br/>原对象失去全部引用（§5.4）
+
+    S->>IT: apply_extract(conn, item_id, **kwargs)
+    alt not ok
+        S->>IT: clear_media_props(...)
+        S->>S: mark_failed(...)
+        Note over S: 这条直接 return。html 是 b''，无泄漏
+    else ok
+        S->>S: 域名规则（kind 可能被改写，与快照无关）
+        S->>AT: has_snapshot(conn, item_id)
+        alt 已有一份
+            AT-->>S: True
+            S->>IT: set_snapshot_error(conn, item_id, "")
+            Note over S: **跳过，不覆盖**（M2-08-04）。<br/>不 pack、不写盘 → 不产生孤儿文件
+        else 还没有
+            AT-->>S: False
+            S->>SN: pack(html, item_id)
+            SN->>SN: gzip.compress(html, compresslevel=6, mtime=0)
+            alt 压缩后 > 2 MiB
+                SN-->>S: PackResult(blob=None, size_bytes=…)
+                S->>IT: set_snapshot_error(conn, item_id, "快照压缩后 N 字节超过 2097152 上限，未保存")
+                Note over S: 不存、不判失败（M2-08-07）
+            else 未超闸门
+                SN-->>S: PackResult(blob=SnapshotBlob(storage_key="ab/….gz", mime="application/octet-stream", size_bytes=…))
+                S->>SN: write(media_root, blob)
+                SN->>SN: persist.write_bytes：.incoming/ → os.replace
+                S->>AT: add_snapshot(conn, item_id, blob)
+                Note over AT: 条件插入：insert … select …<br/>where not exists (同 item 且 role='snapshot')。<br/>单条语句，没有「先查后插」的窗口
+                AT-->>S: True / False
+                S->>IT: set_snapshot_error(conn, item_id, "")
+            end
+        end
+        Note over S: ── 到这一行字节已经放手 ──<br/>下面这 90 秒里没有 8 MiB 常驻
+        S->>MS: _download_media(...)（阶段闸门 90 秒）
+        S->>S: mark_done + enqueue(summarize)
+    end
+
+    Note over S,IT: 失败隔离：上面任何一步抛异常 → 只 log.exception + 写 props.snapshotError，<br/>media 阶段与 mark_done 照常跑。jobs 里**不出现任何新行**，<br/>所以 derive_status 与 M2-10 的九句文案都不受影响（§6）
+
+    Note over A,AT: ── 阶段二：用户点「保存时的原样」──
+    P->>P: _item_row 读到 item.has_snapshot
+    P-->>P: 渲染一个 a 元素：class=kb-snap，href=/api/items/7/snapshot，文案「保存时的原样」
+    Note over P: 没有快照 → 这一段是空串，<br/>不留占位、不加灰字（M2-08-11）
+    A->>A: item_id 非整数 → 400
+    A->>AT: snapshot_for_item(conn, item_id)
+    alt 查不到（无快照 / 条目已软删）
+        AT-->>A: None
+        A-->>A: 404（空响应 + nosniff，与 /api/media 同形）
+    else 查到
+        AT-->>A: SnapshotRef(storage_key, mime, size_bytes, title)
+        A->>A: is_valid_key(key) + (media_root/key).resolve() 仍在 root 内
+        alt 越界 / 文件不存在
+            A-->>A: 404
+        else 文件在
+            A->>A: data = read_bytes(); html = gzip.decompress(data)
+            alt 解压抛 OSError / BadGzipFile
+                A-->>A: 500 + 「快照文件损坏，读不出来」
+            else 解压成功
+                A->>A: content_disposition(title, item_id) → 常量 ASCII 名 + quote() 出来的 UTF-8 名
+                A-->>A: 200
+                Note over A: Content-Type 只写 text/html，**不写 charset**：<br/>写 utf-8 会让 GBK 页面被 HTTP 头压过 <meta>，<br/>打开是一屏乱码（§7.4）<br/>Content-Disposition: attachment（强制下载）<br/>X-Content-Type-Options: nosniff<br/>Content-Security-Policy: sandbox; default-src 'none'<br/>Cache-Control: private, no-store
+            end
+        end
+    end
+
+    Note over W,IT: ── 阶段三：备份（零配置，不在本轮代码里）──
+    W->>W: kb/backup/runner.py 的备份源 = dump 目录 + media_root
+    Note over W: 快照落在 media_root 下，因此**自动进每日备份**，<br/>不需要任何新配置（PRD §5.5）

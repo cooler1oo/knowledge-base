@@ -1,0 +1,183 @@
+classDiagram
+    direction LR
+
+    %% ── 抓取层：本轮唯一改动是「多带一个字段」 ─────────────────────
+    class ExtractResult {
+        <<frozen dataclass·kb/extract/normalize.py·既有，加一个字段>>
+        +str kind
+        +str title
+        +str content_text
+        +str raw_url
+        +str platform
+        +list~MediaItem~ media
+        +bytes html
+        html 默认 b""：全仓 13 处构造点
+        **一行都不用改**，只有 article.py
+        的两个成功分支显式传它
+    }
+
+    class ArticleFetcher {
+        <<dataclass·kb/extract/article.py·既有>>
+        +HtmlGetter html_getter
+        +fetch(url) ExtractOutcome
+        -_render_fallback(url, static_len, raw, base_url) ExtractOutcome
+        +MAX_HTML_BYTES int = 8388608
+        静态成功分支填 response.content
+        渲染成功分支填 result.html
+        **失败路径一律不填**（默认 b"")
+    }
+
+    class router {
+        <<module·kb/extract/router.py·本轮零改动>>
+        +extract(url, hub, article_fetcher) ExtractOutcome
+    }
+
+    class ExtractOutcome {
+        <<frozen dataclass·kb/extract/router.py·既有>>
+        +bool ok
+        +str route
+        +str kind
+        +ExtractResult data
+        +str error
+    }
+
+    %% ── 媒体层：压缩与落盘，纯函数 + 一次写盘 ──────────────────────
+    class snapshot {
+        <<module·kb/media/snapshot.py·新文件>>
+        +ROLE str = "snapshot"
+        +MIME str = "application/octet-stream"
+        +EXT str = "gz"
+        +MAX_GZ_BYTES int = 2097152
+        +GZIP_LEVEL int = 6
+        +pack(html, item_id) PackResult
+        +write(media_root, blob) None
+        pack() 不抛：超闸门返回 blob=None
+        write() 抛 OSError（磁盘满/只读）
+    }
+
+    class SnapshotBlob {
+        <<frozen dataclass·kb/media/snapshot.py>>
+        +str storage_key
+        +str mime
+        +int size_bytes
+        +str sha256
+        size_bytes 是**压缩后**字节：
+        磁盘占用与备份体积的唯一口径
+    }
+
+    class PackResult {
+        <<frozen dataclass·kb/media/snapshot.py>>
+        +SnapshotBlob blob
+        +int size_bytes
+        blob 为 None 表示超 2 MiB 闸门，
+        size_bytes 仍给值（props 里要写它）
+    }
+
+    class persist {
+        <<module·kb/media/persist.py·既有，零改动>>
+        +write_bytes(media_root, key, data) None
+        .incoming/ → os.replace，已存在跳过
+    }
+
+    class layout {
+        <<module·kb/media/layout.py·既有，零改动>>
+        +storage_key(item_id, sha256, ext) str
+        +KEY_RE Pattern
+        ext 只允许 [a-z0-9]{1,5}，
+        所以后缀写 gz、不能写 html.gz
+    }
+
+    %% ── 存储层：唯一写 attachments 的地方 ──────────────────────────
+    class attachments_store {
+        <<module·kb/store/attachments.py·加四个函数>>
+        +REPLACEABLE_ROLES tuple
+        +has_snapshot(conn, item_id) bool
+        +add_snapshot(conn, item_id, blob) bool
+        +snapshot_for_item(conn, item_id) SnapshotRef
+        +list_for_item(conn, item_id) list~AttachmentInfo~
+        REPLACEABLE_ROLES 保持
+        ("cover","image")**不变**（M2-08-05）
+    }
+
+    class items_store {
+        <<module·kb/store/items.py·加一个函数与一列>>
+        +set_snapshot_error(conn, item_id, error) None
+        +_LIST_SQL str
+        +has_snapshot 只取布尔，不取 key
+    }
+
+    class SnapshotRef {
+        <<frozen dataclass·kb/store/attachments.py>>
+        +str storage_key
+        +str mime
+        +int size_bytes
+        +str title
+        已软删的条目查不到（join items
+        带 deleted_at is null）
+    }
+
+    class ItemSummary {
+        <<frozen dataclass·kb/store/items.py·加一个默认字段>>
+        +bool fetch_failed
+        +str fetch_error
+        +bool has_snapshot
+        新字段放**最后**且带默认值：
+        两处 _summary() 辅助函数零改动
+    }
+
+    %% ── worker：时序与失败隔离都在这里 ────────────────────────────
+    class steps {
+        <<module·kb/worker/steps.py·run_fetch 插入两个动作>>
+        +run_fetch(conn, item_id, job_id, extractor, media_stage, media_root) None
+        +_outcome_to_kwargs(item_url, outcome) dict
+        -_take_html(outcome) tuple
+        -_write_snapshot(conn, item_id, html, media_root) None
+        快照在 apply_extract 之后、
+        _download_media 之前写；任何失败只写 props
+    }
+
+    %% ── api 层：唯一给用户的出口 ──────────────────────────────────
+    class snapshot_api {
+        <<module·kb/api/snapshot.py·新文件>>
+        +download(pool, media_root) Handler
+        +content_disposition(title, item_id) str
+        -_safe_stem(title) str
+        文件名两段式：常量 ASCII filename=
+        + quote() 出来的 filename*=
+    }
+
+    class pages {
+        <<module·kb/api/pages.py·_item_row 加一个条件元素>>
+        +_item_row(item) str
+        无快照不出现该元素、不留占位
+    }
+
+    class items_api {
+        <<module·kb/api/items.py·detail 加一个键>>
+        +detail(pool) Handler
+    }
+
+    %% ── 关系 ──────────────────────────────────────────────────────
+    router ..> ExtractOutcome : 原样上抛（零改动）
+    ExtractOutcome ..> ExtractResult : data
+    ArticleFetcher ..> ExtractResult : 两个成功分支填 html
+    steps ..> ExtractOutcome : 只读一次，之后只认 kwargs
+    steps ..> snapshot : pack(html, item_id)
+    snapshot ..> SnapshotBlob : 构造
+    snapshot ..> layout : storage_key(item_id, sha256, "gz")
+    snapshot ..> persist : write_bytes(media_root, key, gz)
+    steps ..> attachments_store : has_snapshot / add_snapshot
+    steps ..> items_store : set_snapshot_error
+    snapshot_api ..> attachments_store : snapshot_for_item
+    snapshot_api ..> layout : is_valid_key（复用同一道格式校验）
+    snapshot_api ..> snapshot_api : content_disposition → Response
+    pages ..> ItemSummary : 读 has_snapshot 决定要不要渲染链接
+    items_api ..> attachments_store : list_for_item
+
+    note for ExtractResult "**字节只在这一个字段里活着。**<br/>它不许进 `_outcome_to_kwargs` 的返回值——那个 dict 会被<br/>`apply_extract` 写进 `props` jsonb，混进二进制就等于往<br/>GIN 索引里塞 8 MiB。<br/>worker 侧用 `_take_html()` 把字节从对象里摘出来，<br/>之后 `outcome` 指向一个 `html=b''` 的副本（§5.4）。"
+    note for ArticleFetcher "两个成功分支各填一次：<br/>静态路径 `response.content`（≤8 MiB，`MAX_HTML_BYTES` 已拦）；<br/>渲染兜底 `result.html`（`headless.RenderResult`）。<br/>**失败分支一个都不填**——失败本来就没有字节，<br/>M2-10 的失败分类因此一个字不用动。"
+    note for snapshot "**压缩只在这里做，解压只在 api 做。**<br/>`compresslevel=6, mtime=0`：mtime 必须钉死，<br/>否则同一份 HTML 两次压缩出不同字节 → 不同 storage_key<br/>→ 重跑时 `write_bytes` 的「已存在就跳过」永远不命中。<br/>PRD §7 的压缩比实测就是按 level 6 量的。"
+    note for attachments_store "**插入是条件插入，不是先查后插。**<br/>`insert … select … where not exists (同 item 同 role)`，<br/>单条语句、单事务、无窗口。<br/>表里**没有**「同一 role 只能一条」的唯一约束（0001_schema.sql），<br/>所以这条语句是唯一的一条一份防线。"
+    note for steps "**顺序是本轮最容易被写反的地方。**<br/>媒体阶段最长 90 秒（`STAGE_BUDGET_SEC`），<br/>把快照写在它之后 = 一份 ≤8 MiB 的字节常驻 90 秒。<br/>所以卡在 `apply_extract` 之后、`_download_media` 之前，<br/>写完立刻把局部变量置 `b''`。"
+    note for snapshot_api "**文件名不能用标题直接拼。**<br/>`items.title` 来自第三方页面，含引号/分号/CRLF 时<br/>就是一次响应头注入。<br/>做法是「ASCII 兜底名完全常量 + 标题只经 `quote()` 出现一次」，<br/>注入面按构造消失，不靠过滤清单（§8）。"
+    note for pages "**零内联 onclick、事件委托**（M2-10 立的纪律）。<br/>这条链接是纯 `<a href>`，不需要 JS。<br/>类名 `kb-snap`：不许用 `kb-alert-banner`，也不许 `role='alert'`<br/>——那两个名字是 E-23 判据 9 的 grep 依赖。"
