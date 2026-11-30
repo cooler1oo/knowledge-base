@@ -26,6 +26,7 @@ import pytest
 
 from kb.media.models import StoredBlob
 from kb.store import attachments as attachments_store
+from kb.store import items as items_store
 from kb.store.db import connect
 from kb.store.migrate import discover, migrate
 
@@ -583,3 +584,191 @@ def test_多条cover时取sort_order最小的(conn):
     chosen = attachments_store.primary_media_id(conn, item_id)
     row = conn.run("select storage_key from attachments where id = :i", i=chosen)[0]
     assert str(row[0]) == "ab/" + "2" * 32 + ".jpg"
+
+
+# ── M2-08 T02：整页快照（判据 7 / 8 / 10 / A1）──────────────────
+#
+# 这四条只能在平板跑（本机没有 Postgres）。对应的**纯单测**版在
+# `tests/test_media_snapshot.py`：`REPLACEABLE_ROLES` 的逐字断言、条件插入的
+# SQL 形状、`set_snapshot_error` 的三态参数都在那里，本机能跑。
+#
+# 这里补的是**只有真库能证明**的部分：条件插入在真 PG 上真的不插第二行、
+# `deleted_at` 守卫真的把软删条目的快照挡住、`props` 的 `-` 与 `||` 语义真的是
+# 「删键 / 写键」而不是「写空串」。
+
+
+def _snapshot_blob(key: str = "cd/" + "d" * 32 + ".gz", size: int = 4321):
+    """一个与 `kb.media.snapshot.SnapshotBlob` 同形状的对象。
+
+    不 import 那个类：store 层只用 `getattr` 读四个字段（`BlobLike` 的 docstring
+    记着这条边界），用真类会让「store 不认识媒体层类型」这条性质失去证据。
+    """
+
+    class _Blob:
+        storage_key = key
+        mime = "application/octet-stream"
+        size_bytes = size
+        sha256 = "e" * 64
+
+    return _Blob()
+
+
+def _snapshot_rows(conn, item_id: int) -> list[tuple[object, ...]]:
+    raw = conn.run(
+        "select id, storage_key, mime, size_bytes, created_at from attachments "
+        "where item_id = :i and role = 'snapshot' order by id",
+        i=item_id,
+    )
+    return [tuple(row) for row in raw]
+
+
+def test_条件插入第一次True第二次False(conn):
+    """判据 7。`add_snapshot` 调两次：第一次 `True`、第二次 `False`，
+    表里该 item 只有一行 `role='snapshot'`，`storage_key` 与 `created_at` 不变。
+
+    这条是验收 A2（重抓不替换）的库侧证据：第二次调用必须**什么都不做**
+    ——不是 `on conflict do update`（那是「新版盖旧版」，而快照要的是首次写下后
+    只读）。表里没有任何「同 item 同 role 唯一」的约束，所以这条性质只由那条
+    条件插入保证。
+    """
+    item_id = _item(conn)
+    blob = _snapshot_blob()
+
+    first = attachments_store.add_snapshot(conn, item_id, blob=blob)
+    before = _snapshot_rows(conn, item_id)
+    second = attachments_store.add_snapshot(
+        conn, item_id, blob=_snapshot_blob(key="ef/" + "f" * 32 + ".gz", size=1)
+    )
+    after = _snapshot_rows(conn, item_id)
+
+    assert first is True
+    assert second is False
+    assert len(after) == 1, "插进了第二行"
+    assert after == before, "已有那份被替换了（id / key / created_at 必须全不变）"
+    row = after[0]
+    assert str(row[1]) == blob.storage_key
+    assert str(row[2]) == "application/octet-stream"
+    assert int(row[3]) == blob.size_bytes == 4321
+
+
+def test_快照的mime与role都在CHECK白名单内(conn):
+    """`role='snapshot'` 与 `mime='application/octet-stream'` 都不需要新迁移。
+
+    这条钉的是「零迁移」这句话：两个值都落在 CHECK 里，所以插得进去。
+    """
+    item_id = _item(conn)
+
+    assert attachments_store.add_snapshot(conn, item_id, blob=_snapshot_blob()) is True
+    assert len(_snapshot_rows(conn, item_id)) == 1
+
+
+def test_软删后查不到快照(conn):
+    """判据 8。条目软删后 `snapshot_for_item` 返回 `None`。
+
+    `deleted_at is null` 写在 SQL 的 join 条件里，而不是让调用方去查条目状态。
+    回收站恢复（清空 `deleted_at`）之后又能查到——这条性质不需要另一条用例，
+    因为恢复只是把那一列置空，SQL 形状不变。
+    """
+    item_id = _item(conn)
+    attachments_store.add_snapshot(conn, item_id, blob=_snapshot_blob())
+    assert attachments_store.snapshot_for_item(conn, item_id) is not None
+
+    conn.run("update items set deleted_at = now() where id = :i", i=item_id)
+
+    assert attachments_store.snapshot_for_item(conn, item_id) is None
+
+
+def test_snapshot_for_item带出标题与四个字段(conn):
+    """端点要用这四样：门牌号、mime、压缩后大小、标题（派生下载名）。"""
+    item_id = _item(conn)
+    blob = _snapshot_blob()
+    attachments_store.add_snapshot(conn, item_id, blob=blob)
+
+    ref = attachments_store.snapshot_for_item(conn, item_id)
+
+    assert ref is not None
+    assert ref.storage_key == blob.storage_key
+    assert ref.mime == "application/octet-stream"
+    assert ref.size_bytes == 4321
+    assert ref.title == "x"  # `_item()` 插的标题
+
+
+def test_replace_for_item跑两次快照行仍在(conn):
+    """判据 9 的复核（既有用例 `test_只替换cover与image不动其他role` 覆盖同一
+    性质，这里用**真的** `add_snapshot` 写的那一行再验一次）。
+
+    `REPLACEABLE_ROLES` 里多一个 `'snapshot'` 时，这条与那条会同时红——而纯单测
+    版（`tests/test_media_snapshot.py`）在本机就能红。
+    """
+    item_id = _item(conn)
+    attachments_store.add_snapshot(conn, item_id, blob=_snapshot_blob())
+
+    attachments_store.replace_for_item(conn, item_id, [_blob()])
+    attachments_store.replace_for_item(conn, item_id, [])
+
+    assert len(_snapshot_rows(conn, item_id)) == 1, "快照被 fetch 重跑删掉了"
+
+
+def test_set_snapshot_error三态(conn):
+    """判据 10。非空 → 写入；空串 → **键不存在**（不是空串）。
+
+    为什么不是空串：`/api/items/{id}` 会把 `props` 原样返回，`snapshotError: ""`
+    在界面上是「有一个空的错误」而不是「没有错误」。这也是 `set_media_props`
+    对 `mediaError` 的同一手法。
+    """
+    item_id = _item(conn)
+
+    items_store.set_snapshot_error(conn, item_id, "快照写盘失败：OSError")
+    props = conn.run("select props from items where id = :i", i=item_id)[0][0]
+    assert props["snapshotError"] == "快照写盘失败：OSError"
+
+    items_store.set_snapshot_error(conn, item_id, "")
+    props = conn.run("select props from items where id = :i", i=item_id)[0][0]
+    assert "snapshotError" not in props, "空串分支没有删键"
+
+
+def test_set_snapshot_error不碰别的键(conn):
+    """`||` 是合并，不是替换：媒体阶段的 `mediaError` 与 `fetchError` 都不受影响。
+
+    这条挡的是「快照失败把媒体失败的原因抹掉」——那种串味只在两个键同时存在时
+    出现，而排障时看到的是假信息。
+    """
+    item_id = _item(conn)
+    conn.run(
+        "update items set props = cast(:p as jsonb) where id = :i",
+        i=item_id,
+        p='{"mediaError": "封面没下到", "fetchError": ""}',
+    )
+
+    items_store.set_snapshot_error(conn, item_id, "快照落库失败：DatabaseError")
+
+    props = conn.run("select props from items where id = :i", i=item_id)[0][0]
+    assert props["snapshotError"] == "快照落库失败：DatabaseError"
+    assert props["mediaError"] == "封面没下到"
+    assert props["fetchError"] == ""
+
+
+def test_list_for_item按sort_order输出且不含storage_key(conn):
+    """详情端点的附件清单：顺序 `sort_order, id`，内容是五样（id/role/mime/
+    size_bytes/created_at）。
+
+    `AttachmentInfo` **刻意不含 storage_key**——它能不能被序列化出去由 api 层决定，
+    而 store 侧不给它，等于从源头少一条泄露路径。
+    """
+    item_id = _item(conn)
+    conn.run(
+        "insert into attachments (item_id, role, storage_key, mime, size_bytes, sha256, sort_order) "
+        "values (:i, 'image', :k2, 'image/png', 20, :s, 2), "
+        "       (:i, 'cover', :k1, 'image/jpeg', 10, :s, 0)",
+        i=item_id,
+        k1="ab/" + "3" * 32 + ".jpg",
+        k2="ab/" + "4" * 32 + ".png",
+        s="7" * 64,
+    )
+    attachments_store.add_snapshot(conn, item_id, blob=_snapshot_blob())
+
+    rows = attachments_store.list_for_item(conn, item_id)
+
+    assert [row.role for row in rows] == ["cover", "image", "snapshot"]
+    assert [row.size_bytes for row in rows] == [10, 20, 4321]
+    assert all(not hasattr(row, "storage_key") for row in rows)

@@ -74,6 +74,17 @@ class ItemSummary:
     #: 默认值不是可选的装饰：`tests/test_pages_upload.py::_summary` 用关键字参数
     #: 构造 `ItemSummary`，两个新字段有默认值让它一行都不用改。
     fetch_error: str | None = None
+    #: 这条内容有没有整页快照（M2-08）。**只取布尔，不取 `storage_key`**：
+    #:
+    #: 1. 列表里那个链接的 `href` 是 `/api/items/{id}/snapshot`，不需要 key。
+    #: 2. 把 key 取出来再塞进模板，等于让 `storage_key` 出现在 HTML 源码里，
+    #:    而它是一个能直接取文件的句柄（`/api/media/{key}` 认它）。
+    #: 3. 「有没有快照」与「界面要不要渲染链接」是同一件事，布尔就是它的形状。
+    #:
+    #: 放**最后一个字段**且带默认值：`tests/test_pages_failure.py` 与
+    #: `tests/test_pages_upload.py` 的 `_summary()` 辅助函数用关键字构造，默认值
+    #: 让它们一行都不用改。
+    has_snapshot: bool = False
 
 
 @dataclass(frozen=True)
@@ -277,7 +288,8 @@ _LIST_SQL = """
 select i.id, i.kind, i.url, i.title, i.source_domain, i.saved_at, i.status, i.summary,
        coalesce(j.total, 0), coalesce(j.pending, 0),
        coalesce(j.running, 0), coalesce(j.failed, 0),
-       coalesce(j.fetch_failed, false), j.fetch_error
+       coalesce(j.fetch_failed, false), j.fetch_error,
+       coalesce(s.has_snapshot, false)
 from items i
 left join lateral (
   select count(*) as total,
@@ -290,6 +302,23 @@ left join lateral (
             filter (where step = 'fetch' and state = 'failed'))[1] as fetch_error
   from jobs where item_id = i.id
 ) j on true
+-- M2-08：有没有整页快照。**只取布尔，不取那个门牌号**（理由见
+-- `ItemSummary.has_snapshot`）。`limit 1` 让它在「万一有多行」时仍是一次索引
+-- 查找就停；`coalesce(…, false)` 把「没有行」变成 `false`，与 `fetch_failed`
+-- 同一手法。
+--
+-- 注释里刻意不写出「门牌号」那一列的名字：`tests/test_pages_snapshot.py`
+-- 断言这条 SQL 里不出现它，而注释会让那条守卫读到注释而不是代码。
+--
+-- 不加索引：`attachments_item` 是 `(item_id, sort_order)`，按 `item_id` 查找可
+-- 走它、再过滤 `role`。列表一页最多 30 行，每行一次索引查找——真正的成本在
+-- 上面那个 `jobs` lateral，不在这个。
+left join lateral (
+  select true as has_snapshot
+    from attachments a
+   where a.item_id = i.id and a.role = 'snapshot'
+   limit 1
+) s on true
 where i.deleted_at is null
 order by i.id desc
 limit :limit
@@ -335,6 +364,16 @@ def _summary_from_row(row: list[object]) -> ItemSummary:
         # `classify(None)` 都落 `other`，但「库里存的是空串」与「库没记原因」
         # 在排障时是两件事，而这一层不该替排障的人抹平它。
         fetch_error=None if row[13] is None else str(row[13]),
+        # 第 14 列（M2-08）。SQL 里已经 `coalesce(…, false)` 过，不会为 None；
+        # 仍然走 `bool()` 而不直接赋值：假连接（用例）可能给 0/1 或 None。
+        #
+        # ⚠️ 这个下标是 14 而新列必须是 select 列表的**最后一列**：
+        # ① 本函数按**位置下标**取列，插在中间会让后面每一列的下标全部错位，
+        #    症状是 `fetch_error` 读到了 `saved_at`——不报错，只是整列数据串位；
+        # ② `summaries_by_ids` 靠 `.replace("order by i.id desc", "")` 与
+        #    `.replace("limit :limit", "")` 掏空尾巴再包一层 `select * from (…)`，
+        #    改动那段写法会让它语法错。
+        has_snapshot=bool(row[14]),
     )
 
 
@@ -1313,3 +1352,47 @@ with doomed as (
 )
 delete from items where id in (select id from doomed) returning id
 """
+
+
+# ── 整页快照的失败原因（M2-08）──────────────────────────────
+
+
+def set_snapshot_error(
+    conn: pg8000.native.Connection, item_id: int, error: str
+) -> None:
+    """写 `props.snapshotError`。**空串删除该键**，非空写入。
+
+    ## 三态形态与 `set_media_props` 完全一致
+
+    `||` 只覆盖同名键、**不删旧键**，所以成功路径必须显式 `props - 'snapshotError'`
+    ——不删的话，修好一次之后库里会永远留着上一次的原因，而它随
+    `/api/items/{id}` 一起暴露出去。
+
+    ## 为什么**不写 `jobs.error`**、也不 `mark_failed`
+
+    与 `set_media_props` 同一条理由（它的 docstring 有完整版）：`derive_status`
+    只要看到任意 job 是 `failed` 就把条目显示成「处理失败」。一个附件（快照）
+    存不下不该让用户去对一条本来能读的内容点重试。
+
+    ## 为什么键名是 `snapshotError` 而不是复用 `mediaError` / `fetchError`
+
+    三个键各有各的语义与各自的清空时机。复用 `mediaError` 会与媒体阶段抢同一个
+    键：媒体阶段成功时 `set_media_props` 会把它删掉，于是快照失败的原因被静默
+    抹掉；复用 `fetchError` 则直接等于「这条抓取失败了」，而它没有。
+
+    ## 这个键不会进入任何失败分类的扫描面
+
+    `kb/failure.py` 只吃 `jobs.error` 那一列（`classify()` 的入参），
+    `props.snapshotError` 从不流到那里。`tests/test_failure_sources.py`
+    登记的五个调用点本函数一个都不涉及。
+    """
+    conn.run(
+        "update items set "
+        " props = case when :err = '' then props - 'snapshotError' "
+        "                else props || cast(:e as jsonb) end, "
+        " updated_at = now() "
+        "where id = :i",
+        i=item_id,
+        err=error,
+        e=json.dumps({"snapshotError": error}, ensure_ascii=False),
+    )

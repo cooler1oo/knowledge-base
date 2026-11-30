@@ -473,3 +473,104 @@ def test_normalize_payload_落库前就收口正文上限():
     )
 
     assert len(result.content_text) <= MAX_CONTENT_CHARS
+
+
+# ── T01 / M2-08：`ExtractResult.html` 承载快照字节 ─────────────
+#
+# 判据编号与设计 §15.2 的 T01 一致（本文件负责 4 / 5 / 6 三条；1 / 2 / 3 在
+# `tests/test_extract_article.py`，第 7 条是两个文件全绿，第 8 条是
+# `tests/test_failure_sources.py` 零改动仍全绿）。
+
+
+def test_parsehub路线不填html_字段():
+    """判据 4。`normalize_payload()` 的返回 `html == b""`。
+
+    这是「parsehub 路线零快照」在抓取层的唯一依据：`run_fetch` 的判据是
+    **字节非空**，不是 route 名。所以这条断言同时也是「抖音链接不会存快照」
+    这条验收（A3）的第一环。
+
+    顺带断言 `media` 的长度仍与既有用例一致：证明本轮没有碰 parsehub 路径。
+    """
+    from kb.extract.normalize import normalize_payload
+
+    result = normalize_payload(load("douyin_video"))
+
+    assert result.html == b""
+    assert isinstance(result.html, bytes)
+    assert len(result.media) == 1, "parsehub 的媒体归一被改动了"
+
+
+def test_图文路线也不填html_字段():
+    """判据 4 的另一半：图文（`media` 是 list 那一支）同样不填。"""
+    from kb.extract.normalize import normalize_payload
+
+    result = normalize_payload(load("douyin_image"))
+
+    assert result.html == b""
+    assert len(result.media) == 1
+
+
+def test_html是最后一个字段且默认空字节():
+    """判据 5。字段顺序的末位是 `html`，默认值是 `b""`。
+
+    **为什么钉顺序**：今天全仓 13 处 `ExtractResult(` 全是关键字构造，把 `html`
+    挪到 `media` 之前不会有任何东西报错；但明天有人按位置构造时就会错位——而
+    `bytes` 与 `list[MediaItem]` 互换的位置错误在运行时表现为「媒体全丢」或
+    「快照存了一坨媒体列表的 repr」，两者都不报错。
+    """
+    import dataclasses
+
+    from kb.extract.normalize import ExtractResult
+
+    fields = dataclasses.fields(ExtractResult)
+
+    assert [f.name for f in fields][-1] == "html"
+    assert fields[-1].default == b""
+    assert fields[-1].default_factory is dataclasses.MISSING
+
+
+def test_六个既有字段一个不少且顺序不变():
+    """判据 6 的机器版（替代 `git diff` 的人工读数）。
+
+    `media` 仍在、六个既有字段名一个不少、顺序与加字段之前完全一致。这条与
+    判据 5 互补：判据 5 只说末位是 `html`，本条说前面那六个没被动过。
+    """
+    import dataclasses
+
+    from kb.extract.normalize import ExtractResult
+
+    names = [f.name for f in dataclasses.fields(ExtractResult)]
+
+    assert names[:6] == [
+        "kind",
+        "title",
+        "content_text",
+        "raw_url",
+        "platform",
+        "media",
+    ]
+    # `media` 的默认值仍是 `list`（`default_factory`），不是 `None`：
+    # 改成 `None` 会让所有 `for m in data.media` 的调用点炸掉。
+    media_field = next(
+        f for f in dataclasses.fields(ExtractResult) if f.name == "media"
+    )
+    assert media_field.default_factory is list
+
+
+def test_关键字构造时不必给html():
+    """`b""` 默认值存在的全部意义：13 处既有构造点一行都不用改。
+
+    这条用一个只给六个字段的关键字构造证明它成立——若哪一天 `html` 变成必填，
+    这里会先红，而不是等 13 个调用点各自在生产上炸。
+    """
+    from kb.extract.normalize import ExtractResult
+
+    result = ExtractResult(
+        kind="link",
+        title="标题",
+        content_text="正文",
+        raw_url="https://x.invalid/a",
+        platform="示例",
+    )
+
+    assert result.html == b""

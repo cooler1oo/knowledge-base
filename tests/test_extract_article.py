@@ -908,3 +908,135 @@ async def test_正文够长时一次都不渲染(monkeypatch: pytest.MonkeyPatch
 
     assert outcome.ok is True
     assert calls == [], "静态路径成功了还去渲染，等于每条内容白花 6 秒"
+
+
+# ── T01 / M2-08：成功分支把 HTML 字节交下来 ────────────────────
+#
+# 判据 1 / 2 / 3（设计 §15.2）。这三条只验「字节有没有被交下来、交给的是不是
+# 抽正文那一份」；「解析后逐字节相同」那条 A1 在 worker 侧（
+# `tests/test_worker_snapshot.py`）与真库侧（`tests/test_store_attachments_pg.py`）。
+
+
+@pytest.mark.asyncio
+async def test_静态路径成功时交出原始字节():
+    """判据 1。`outcome.data.html` **逐字节等于**假 getter 返回的字节。
+
+    三条容易写错的实现都会被这条挡下：
+
+    | 错误实现 | 这条怎么红 |
+    |---|---|
+    | 不填（沿用默认 `b""`） | `b"" != 页面字节` |
+    | 先 decode 再 encode（`content` 变 `content.decode(...).encode()`） | GBK 页面的字节会变，`==` 不成立 |
+    | 填了渲染结果或正文的 repr | 长度与内容都不对 |
+    """
+    fetcher, getter = _fetcher(PAGE_WITH_CHROME)
+    expected = getter.responses["https://example.com/a"].content
+    assert expected, "夹具必须真的带字节，否则这条断言恒真"
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert outcome.ok is True
+    assert outcome.data is not None
+    assert outcome.data.html == expected
+    assert len(outcome.data.html) == len(expected), "长度变了说明做了编码转换"
+
+
+@pytest.mark.asyncio
+async def test_静态路径的字节与非UTF8页面逐字节相同():
+    """判据 1 的边界版：GBK 页面的字节必须**原样**交下来。
+
+    `article.py` 的模块 docstring 明写「不手工解码」。这条用真实的 GBK 字节
+    钉住它：任何 decode→encode 的往返都会让 `==` 失败（替换字符不可逆）。
+    """
+    html = (
+        '<html><head><meta charset="gbk"><title>中文标题</title></head><body>'
+        f"<article><p>{_ARTICLE_BODY}</p></article></body></html>"
+    ).encode("gbk")
+    getter = FakeGetter(
+        {
+            "https://example.com/a": HtmlResponse(
+                status=200, final_url="https://example.com/a", content=html
+            )
+        }
+    )
+    fetcher = ArticleFetcher(html_getter=getter)
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert outcome.ok is True
+    assert outcome.data is not None
+    assert outcome.data.html == html
+    # 反向自证：这份字节**不是** UTF-8，所以「转成 str 再转回来」必不等。
+    assert outcome.data.html != html.decode("gbk").encode("utf-8")
+
+
+@pytest.mark.asyncio
+async def test_渲染兜底成功时交出渲染后的DOM(monkeypatch: pytest.MonkeyPatch):
+    """判据 2。渲染兜底分支交出的是 `RenderResult.html`，不是静态那份。
+
+    为什么必须是渲染后的 DOM：静态那份抽不出正文（空壳），存它等于存了个空白页。
+    「快照与正文同源」这条纪律在这里落地——正文是从 `result.html` 抽的。
+    """
+    _allow_headless(monkeypatch)
+    rendered = _long_page()
+    _headless_stub(
+        monkeypatch,
+        headless.RenderResult(
+            ok=True, html=rendered, size=len(rendered), elapsed_ms=6000
+        ),
+    )
+    fetcher, getter = _fetcher(DYNAMIC_SHELL)
+    static_bytes = getter.responses["https://example.com/a"].content
+    assert rendered != static_bytes, "夹具要求两份字节不同，否则分不清填了哪一份"
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert outcome.ok is True
+    assert outcome.data is not None
+    assert outcome.data.html == rendered
+    assert outcome.data.html != static_bytes, "填成了静态那份，快照会是一张空壳页"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "label"),
+    [
+        (HtmlResponse(status=404), "404"),
+        (HtmlResponse(status=403), "403"),
+        (HtmlResponse(error="抓取超时（连接 5s / 读 20s / 总 30s）"), "超时"),
+        (HtmlResponse(status=200, content=VERIFY_PAGE.encode()), "正文过短"),
+    ],
+)
+async def test_失败分支没有data更没有html(response: HtmlResponse, label: str):
+    """判据 3。四种失败路径都是 `data is None`——**不是**「data 有但 html 空」。
+
+    这条区别有实际后果：`run_fetch` 的判据是 `outcome.ok`，而如果哪一天有人给
+    失败路径也造一个 `ExtractResult`，`_take_html` 会安静地返回 `b""`、下游一切
+    正常，**只有这条断言能发现「失败路径开始携带半成品」**。
+    """
+    getter = FakeGetter({"https://example.com/a": response})
+    fetcher = ArticleFetcher(html_getter=getter)
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert outcome.ok is False, label
+    assert outcome.data is None, f"{label}：失败路径不该有 data"
+    assert outcome.error
+
+
+@pytest.mark.asyncio
+async def test_渲染失败时也没有data(monkeypatch: pytest.MonkeyPatch):
+    """判据 3 的渲染分支：`headless.render` 超时 → 没有 `data`、没有字节。
+
+    渲染失败**有**一份静态字节在手（`raw=response.content`），但那份抽不出正文，
+    存下来也没有意义；而「失败就没有快照」这条语义必须一致，不能让「渲染失败」
+    成为唯一一条会存空壳快照的路径。
+    """
+    _allow_headless(monkeypatch)
+    _headless_stub(monkeypatch, code=headless.RENDER_TIMEOUT)
+    fetcher, _getter = _fetcher(DYNAMIC_SHELL)
+
+    outcome = await fetcher.fetch("https://example.com/a")
+
+    assert outcome.ok is False
+    assert outcome.data is None

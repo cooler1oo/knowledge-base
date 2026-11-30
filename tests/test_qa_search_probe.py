@@ -95,9 +95,11 @@ class _FakeConn:
                         0,
                         0,
                         # 12/13：M2-10 的 `fetch_failed` / `fetch_error`
-                        # （列顺序与 `items._LIST_SQL` 一致，共 14 列）。
+                        # 14：M2-08 的 `has_snapshot`
+                        # （列顺序与 `items._LIST_SQL` 一致，共 15 列）。
                         False,
                         None,
+                        False,
                     ]
                 )
             return out

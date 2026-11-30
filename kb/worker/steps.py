@@ -8,11 +8,15 @@
 四个入口的签名按 `§4.2.1` 定死，`ai_client` **只出现在 `run_summarize` 里**：
 
 ```python
-run_fetch(conn, item_id, job_id, *, extractor)
+run_fetch(conn, item_id, job_id, *, extractor, media_stage=None, media_root=None)
 run_summarize(conn, item_id, job_id, *, ai_client, runtime, now)
 run_tag(conn, item_id, job_id)
 run_index(conn, item_id, job_id, *, indexer, upstream)
 ```
+
+`media_stage` / `media_root` 两个都有默认值（M8 媒介阶段与 M2-08 快照）：
+`media_root=None` 时从 `media_stage.media_root` 取，两个都没有就不写快照，
+所以 `run_once` 那一行仍然不用改。
 
 这是「11 处现有 `run_once` 调用一行都不用改」的机制：`run_fetch` 与 `run_tag`
 不接收 `ai_client`，所以 `ai_client=None` 对它们完全无影响。
@@ -35,8 +39,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import is_dataclass, replace
 from datetime import datetime
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
 from kb.ai import prompts
 from kb.ai.outcomes import (
@@ -47,7 +53,7 @@ from kb.ai.outcomes import (
 )
 from kb.ai.validate import validate_tags
 from kb.extract.normalize import domain_of
-from kb.media import persist, plan
+from kb.media import persist, plan, snapshot
 from kb.search.config import (
     DEFER_MEILI_DOWN_SEC,
     DEFER_MEILI_UNAUTHORIZED_SEC,
@@ -136,6 +142,50 @@ def _media_to_dict(media: Any) -> dict[str, object]:
     return {key: out[key] for key in _MEDIA_KEYS if key in out}
 
 
+def _take_html(outcome: Any) -> tuple[bytes, Any]:
+    """把快照字节从抓取结果里摘出来，并让它不再被 `outcome` 引用。
+
+    ## 为什么不是「就地置空」
+
+    `ExtractResult` / `ExtractOutcome` 都是 `frozen=True`，赋不进去。
+    `dataclasses.replace()` 造一个新对象，旧对象随即失去全部引用、连同它的
+    `html` 字段一起可回收。
+
+    ## 为什么返回值是二元组
+
+    调用方要拿到的就是「字节」和「一个不再持有字节的 outcome」。写成两个函数
+    （`_peek` + `_strip`）会让「只摘不剥」成为一种合法用法，而那正是要避免的
+    状态：字节在对象里活着，谁也不知道它什么时候会被回收。
+
+    ## 非 dataclass 的 outcome 怎么办
+
+    用例里的假实现可能不是 dataclass。`dataclasses.replace()` 对它会抛
+    `TypeError`，而 `run_fetch` 的调用方（`run_once`）会把它收成 job 失败——
+    那是一条与快照无关的任务被快照拖红。所以这里先判 `is_dataclass`，不是就原样
+    返回。代价写明：那种情形下字节仍被原对象引用到函数返回，**而这样的对象只
+    出现在用例里**（`router.extract()` 的契约是返回 `ExtractOutcome`）。
+
+    ## 返回 `b""` 的三种情形
+
+    `ok=False`（`data is None`）、parsehub 路线（`normalize_payload` 不填
+    `html`）、以及假实现给了非字节的怪值。三种都是「这条没有可存的页面」，
+    与设计 §1.1 的判据「字节非空才写快照」同义——判据是数据本身，**不是
+    `outcome.route` 的名字**（`run_fetch` 里不许出现 `ROUTE_ARTICLE`，否则
+    「谁填了字节」与「route 等于什么」会变成两个真相源）。
+    """
+    data = getattr(outcome, "data", None)
+    raw = getattr(data, "html", b"")
+    if not isinstance(raw, bytes) or not raw:
+        return b"", outcome
+    if not (is_dataclass(outcome) and is_dataclass(data)):
+        return raw, outcome
+    # `cast` 只为过 mypy：`is_dataclass()` 的类型收窄会把两侧都变成
+    # `DataclassInstance | type[DataclassInstance]`，而 `replace()` 只接受实例。
+    # 运行时形状由 `is_dataclass` 与 `frozen=True` 保证，这里不需要第二道检查。
+    stripped = replace(cast(Any, data), html=b"")
+    return raw, replace(cast(Any, outcome), data=stripped)
+
+
 def run_fetch(
     conn: Conn,
     item_id: int,
@@ -143,6 +193,7 @@ def run_fetch(
     *,
     extractor: Any,
     media_stage: Any = None,
+    media_root: Path | None = None,
 ) -> None:
     """抓取一步。**URL 判空只在这里做**（`AI-11`）。
 
@@ -150,9 +201,11 @@ def run_fetch(
 
     1. `apply_extract` 写回 `items`（元数据先落库——即使后面媒体全失败，
        这条内容已经可用）
-    2. **媒体阶段**：`plan_attachments` → `store_media` → `replace_for_item`
-    3. `mark_done`
-    4. `enqueue(item_id, "summarize")`
+    2. **整页快照**（M2-08）：一份 HTML 字节压成 gzip 落 `media_root` +
+       `attachments` 一行 `role='snapshot'`。**任何失败不影响本条任务的成败**
+    3. **媒体阶段**：`plan_attachments` → `store_media` → `replace_for_item`
+    4. `mark_done`
+    5. `enqueue(item_id, "summarize")`
 
     **顺序不能反**（设计 §0 第 9 条）：反过来在 `mark_done` 失败时会留下一条
     已完成的上游 + 一条待办的下游，重跑上游会产生两条 `pending`，被
@@ -173,6 +226,14 @@ def run_fetch(
     `Downloader` / `ImageEncoder` / `Resolver` 的存在。`None` 时整个阶段跳过
     ——这让 11 处现有 `run_once(pool, extractor)` 的调用**一行都不用改**，
     也不会突然开始联网下载。
+
+    ## `media_root` 参数（M2-08）
+
+    快照落盘的目录。默认 `None` 时从 `media_stage.media_root` 取（`getattr`）：
+    生产装配里 `MediaStage` 必然带着它（`kb/worker/__main__.py` 无条件构造），
+    所以生产路径不用传这个参数，`run_once` 那一行也不用改。两处都取不到时
+    不写快照，只写 `props.snapshotError` 一句「没有媒体目录」——静默跳过会让
+    「这条为什么没有快照」无从查起。
     """
     detail = items_store.get_item(conn, item_id)
     url = "" if detail is None else (detail.url or "")
@@ -195,6 +256,11 @@ def run_fetch(
         return
 
     kwargs = _outcome_to_kwargs(url, outcome)
+    # M2-08：把快照字节从抓取结果里**摘出来**，并让 `outcome` 不再持有它。
+    # 顺序紧跟 `_outcome_to_kwargs` 的理由：字节一旦进了 kwargs 就会进 jsonb，
+    # 而那件事必须在结构上不可能——见 `_outcome_to_kwargs`（那个 dict 的键是
+    # 写死的七个，`html` 不在其中）。
+    html, outcome = _take_html(outcome)
 
     # ── M3-08：域名规则覆盖自动判定 ──────────────────────────
     #
@@ -232,6 +298,29 @@ def run_fetch(
         items_store.clear_media_props(conn, item_id)
         log.info("抓取失败 item=%s: %s", item_id, outcome.error)
         return
+
+    # ── M2-08：整页快照 ──────────────────────────────────────
+    #
+    # **落点三条理由**（一条都不许挪）：
+    #
+    # 1. 在 `apply_extract` **之后**：条目已经可用，快照是「附加物」。抓取结果
+    #    还没落库时先落快照，会留下「有快照行、条目还是空壳」；而 `if not
+    #    outcome.ok: return` 就在上面两行，所以「只对成功条目写快照」由控制流
+    #    保证，不需要再写一遍 `if`。
+    # 2. 在 `_download_media` **之前**：媒体阶段的结构性上界是 90 秒
+    #    （`kb/media/persist.py` 的阶段闸门）。写在它之后等于让一份 ≤8 MiB 的
+    #    字节在内存里常驻 90 秒，而字节在 `apply_extract` 之后就没有用处了。
+    # 3. 紧跟其后的「把 html 置空」那一行是**内存契约**，不是风格问题：它是
+    #    「字节立刻放手」唯一可机器断言的形式（`tests/test_worker_snapshot.py`
+    #    用 `inspect.getsource` 钉住它的位置）。**故意不在这里重复那行代码的
+    #    字面**：注释里出现同一串文字会让那条源码守卫读到注释而不是代码。
+    root = (
+        media_root
+        if media_root is not None
+        else getattr(media_stage, "media_root", None)
+    )
+    _write_snapshot(conn, item_id, html, media_root=root)
+    html = b""
 
     _download_media(conn, item_id, kwargs.get("media") or [], media_stage=media_stage)
 
@@ -307,6 +396,121 @@ def _download_media(
         media_error=persist.summarize_skipped(result.skipped),
         media_truncated=plan.dropped_images(media_items, specs),
     )
+
+
+# ── M2-08：整页快照 ───────────────────────────────────────────
+
+
+def _write_snapshot(
+    conn: Conn,
+    item_id: int,
+    html: bytes,
+    *,
+    media_root: Path | None,
+) -> None:
+    """把这次抓到的 HTML 存成一份 gzip 快照。**任何失败都不碰 `jobs`。**
+
+    顺序是「查 → 压缩 → 写盘 → 条件插入 → 清掉上次的错误键」：
+
+    | 步 | 为什么在这个位置 |
+    |---|---|
+    | `has_snapshot` | **必须在写盘之前**。重抓时字节可能不同 → key 不同 → 写盘会写出一个没有任何行引用的孤儿文件 |
+    | `pack` | 压缩 + 判 2 MiB 闸门。闸门判在压缩**之后**：8 MiB 的原始 HTML 压完常常只有 100 KiB |
+    | `snapshot.write` | 走 `.incoming/` → `os.replace`，正式路径上不会出现半份 HTML |
+    | `add_snapshot` | 条件插入，`False` = 已经有一份（另一个窗口，实际不会发生，见 store 侧注释） |
+
+    ## 四种失败各自的落点（都只写 `props.snapshotError`）
+
+    | 失败 | 值 | 写盘 | 写行 |
+    |---|---|---|---|
+    | 没有媒体目录 | `快照未保存：没有媒体目录` | 否 | 否 |
+    | 压缩后超 2 MiB | `快照压缩后 N 字节超过 M 上限，未保存` | 否 | 否 |
+    | 写盘失败（磁盘满 / 只读） | `快照写盘失败：OSError: …` | 否 | 否 |
+    | 写行失败（数据库异常） | `快照落库失败：…` | 是（孤儿文件） | 否 |
+
+    ## 为什么整段包在 `try/except Exception` 里，而且 `return` 只退出本函数
+
+    一个附件存不下不该让条目变成「处理失败」——这与 R8 媒体口径同一条
+    （`items_store.set_media_props` 的 docstring）。而 `_write_snapshot` 是
+    **独立函数**，所以 `return` 只退出它自己，媒体阶段与 `mark_done` 照常。
+    写成 `run_fetch` 体内的 `except: return` 会**跳过媒体阶段与 `mark_done`**，
+    症状是「抓取成功了但条目一直显示处理中」——那是本函数存在的结构理由。
+
+    `except` 里那次 `set_snapshot_error` 自己也可能抛（数据库断了）。它**不再
+    包一层 try**：数据库断了的时候，紧接着的 `_download_media` 与 `mark_done`
+    一样会抛，整条 job 由 `run_once` 收成 failed——那才是正确的表现。为一个
+    已经挂掉的数据库再吞一次异常，只会让「这条为什么失败」变成「什么都没记」。
+    """
+    try:
+        if not html:
+            # 没有字节 = 这条没有可存的页面（parsehub 路线 / 失败 / 纯文字）。
+            # **不写 props**：那不是错误，写了反而会让 `/api/items/{id}` 里
+            # 每一条视频都挂一句「快照未保存」。
+            return
+
+        if media_root is None:
+            items_store.set_snapshot_error(conn, item_id, "快照未保存：没有媒体目录")
+            return
+
+        if attachments_store.has_snapshot(conn, item_id):
+            # 「一条一份、首次写入后只读」。清掉上一次可能留下的原因：
+            # 那份快照还在，这条内容就有快照。
+            items_store.set_snapshot_error(conn, item_id, "")
+            return
+
+        packed = snapshot.pack(html, item_id=item_id)
+        blob = packed.blob
+        if blob is None:
+            items_store.set_snapshot_error(
+                conn,
+                item_id,
+                f"快照压缩后 {packed.size_bytes} 字节超过 "
+                f"{snapshot.MAX_GZ_BYTES} 上限，未保存",
+            )
+            return
+
+        try:
+            snapshot.write(media_root, blob)
+        except OSError as exc:
+            log.warning(
+                "快照写盘失败 item=%s key=%s：%s: %s",
+                item_id,
+                blob.storage_key,
+                type(exc).__name__,
+                exc,
+            )
+            items_store.set_snapshot_error(
+                conn,
+                item_id,
+                f"快照写盘失败：{type(exc).__name__}: {exc}",
+            )
+            return
+
+        try:
+            inserted = attachments_store.add_snapshot(conn, item_id, blob=blob)
+        except Exception as exc:  # noqa: BLE001 写行失败只记原因，见 docstring
+            log.exception("快照落库失败 item=%s key=%s", item_id, blob.storage_key)
+            items_store.set_snapshot_error(
+                conn,
+                item_id,
+                f"快照落库失败：{type(exc).__name__}: {exc}",
+            )
+            return
+
+        # 成功与「已有一份」都清掉错误键（`set_snapshot_error` 的三态：空串 = 删键）。
+        items_store.set_snapshot_error(conn, item_id, "")
+        log.info(
+            "快照落盘 item=%s key=%s size=%d inserted=%s",
+            item_id,
+            blob.storage_key,
+            blob.size_bytes,
+            inserted,
+        )
+    except Exception:  # noqa: BLE001 一个附件存不下不该让条目失败
+        log.exception("快照写入异常 item=%s", item_id)
+        items_store.set_snapshot_error(
+            conn, item_id, "快照写入异常（详见 worker 日志）"
+        )
 
 
 # ── summarize ─────────────────────────────────────────────────

@@ -95,6 +95,24 @@ class ExtractResult:
     raw_url: str
     platform: str
     media: list[MediaItem] = field(default_factory=list)
+    #: 抽正文用的那份 HTML **原始字节**（M2-08）。空字节表示「这一条没有可存的页面」。
+    #:
+    #: ## 为什么是字节而不是 str
+    #:
+    #: 抓的是第三方的字节，页面编码由它自己的 `<meta charset>` 决定。先 decode 成 str
+    #: 再 encode 回去会改字节，而快照的验收是「解压后与抓取到的字节逐字节相同」。
+    #:
+    #: ## 为什么不在这里压缩
+    #:
+    #: 压缩是「落盘口径」，属于媒体层；抓取层只负责「我看到了什么」。而且压缩要判
+    #: 2 MiB 闸门、要算 storage_key，那些都是落盘时才知道的事。
+    #:
+    #: ## 为什么放最后且带默认值
+    #:
+    #: 全仓 13 处 `ExtractResult(` 构造点全部是**关键字构造**，所以末尾加一个带
+    #: 默认值的字段让它们一行都不用改。默认 `b""` 同时是「parsehub 路线没有
+    #: 页面 HTML」这句实话：`normalize_payload()` 不填它。
+    html: bytes = b""
 
 
 def _as_media_dicts(media: object) -> list[dict[str, Any]]:

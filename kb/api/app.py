@@ -49,6 +49,7 @@ from . import auth, health, pages
 from . import items as items_api
 from . import media as media_api
 from . import search as search_api
+from . import snapshot as snapshot_api
 from . import trash as trash_api
 from . import upload as upload_api
 
@@ -445,6 +446,22 @@ def create_app(pool: Pool, config: AppConfig | None = None) -> Starlette:
             "/api/items/{item_id:int}/retry",
             items_api.retry(pool),
             methods=["POST"],
+        ),
+        # ── 整页快照下载（M2-08 T04）────────────────────────
+        #
+        # **不加进 `PUBLIC_PATHS`**：快照是这条内容的原件，未登录不该拿到。
+        # 不在白名单里即自动走 `SessionMiddleware`，未登录 401 JSON。
+        #
+        # `{item_id:int}` 的正则是 `[0-9]+`，`/api/items/12/snapshot` 不会被
+        # `/api/items/{item_id:int}` 吃掉——与 `restore` / `purge` / `retry`
+        # 同一条机制（M4-03 记着这个坑）。
+        #
+        # 端点自己派生 `.html` 文件名并强制下载（`kb/api/snapshot.py`）；
+        # 磁盘上那个文件是 gzip、库里 mime 是 `application/octet-stream`，
+        # 两者都不直接暴露给用户。
+        Route(
+            "/api/items/{item_id:int}/snapshot",
+            snapshot_api.download(pool, cfg.media_root),
         ),
         # 检索（E-18 / E-20 / M6-01…M6-03、M6-05）。
         # **刻意不加入 PUBLIC_PATHS**：搜索会返回库里的标题、摘要与标签，

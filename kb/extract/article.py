@@ -467,6 +467,8 @@ class ArticleFetcher:
                 content_text=text,
                 raw_url=target,
                 platform=platform,
+                # M2-08：抽正文用的就是这份字节，快照要的就是它（原始字节、不解码）。
+                html=response.content,
             ),
         )
 
@@ -573,6 +575,9 @@ class ArticleFetcher:
                 content_text=text,
                 raw_url=url,
                 platform=platform,
+                # M2-08：渲染兜底时「用来抽正文的那一份」是渲染后的 DOM，
+                # 与静态路径同一条纪律（快照与正文同源）。
+                html=result.html,
             ),
         )
 

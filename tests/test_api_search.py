@@ -101,7 +101,7 @@ class FakeConn:
                     continue
                 title, read_status, status = row
                 total, pending, running, failed = self._COUNTS.get(status, (0, 0, 0, 0))
-                # 列顺序必须与 `items._LIST_SQL` 一致（14 列）。
+                # 列顺序必须与 `items._LIST_SQL` 一致（15 列）。
                 # `_summary_from_row` 的参数顺序是 (pending, running, failed, total)。
                 out.append(
                     [
@@ -122,6 +122,10 @@ class FakeConn:
                         # 与抓取失败原因无关，被测性质不变。
                         False,  # 12 fetch_failed
                         None,  # 13 fetch_error
+                        # 14 是 M2-08 加的 `has_snapshot`（`_LIST_SQL` 的最后一列）。
+                        # 与上面同一手法：补 False 表示「这条没有快照」，而本文件
+                        # 的被测性质（补状态只查一次）与快照无关。
+                        False,  # 14 has_snapshot
                     ]
                 )
             return out
@@ -465,8 +469,9 @@ def test_fallback模式的rankingScore是field_hits除以5() -> None:
                     ]
                 ]
             if "sub.id = any(" in low:
-                # 14 列，与 `items._LIST_SQL` 一致（12/13 是 M2-10 的
-                # `fetch_failed` / `fetch_error`，这条命中没有抓取失败）。
+                # 15 列，与 `items._LIST_SQL` 一致（12/13 是 M2-10 的
+                # `fetch_failed` / `fetch_error`，14 是 M2-08 的 `has_snapshot`；
+                # 这条命中没有抓取失败、也没有快照）。
                 return [
                     [
                         7,
@@ -483,6 +488,7 @@ def test_fallback模式的rankingScore是field_hits除以5() -> None:
                         0,
                         False,
                         None,
+                        False,
                     ]
                 ]
             return []

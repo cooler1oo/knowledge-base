@@ -278,9 +278,22 @@ _BASE_STYLE = (
      不用 `#ce`——那是上传的提示位，一页只有一处，两个来源会串味。 */
   .kb-item-err { font-size: 12px; color: #d93025; margin-top: 4px; min-height: 0; }
   .kb-item-err[hidden] { display: none; }
+  /* ── 整页快照的入口（M2-08）────────────────────────────────
+     `min-height: 44px` 与 `.kb-fail-btn` 的 32px 不同，理由是 PRD §6.2 写的是
+     「点击区高度不小于 44 px 级」，而 44px 是安卓与 WCAG 建议的最小触摸目标。
+     两者冲突时按用户手指的需求取大的那个；视觉上由 12px 字号 + 上下 padding
+     压住，不会让这一行明显变高。
+     `word-break: break-word` 是给长标题的：这一行只有「保存时的原样」五个字，
+     留着是为了将来加字数时不会撑破布局。 */
+  .kb-snap {
+    display: inline-flex; align-items: center; min-height: 44px;
+    font-size: 12px; color: #2f6fed; text-decoration: underline;
+    padding: 4px 0; word-break: break-word;
+  }
   @media (prefers-color-scheme: dark) {
     .kb-fail { color: #f2887d; }
     .kb-fail-btn { background: #26262c; color: #b9c2d4; }
+    .kb-snap { color: #7aa2f7; }
   }
   @media (prefers-color-scheme: dark) {
     textarea { background: #131315 !important; color: #ececee !important;
@@ -843,10 +856,31 @@ def _item_row(item: ItemSummary) -> str:
     title = item.title or "未命名"
     # 副标题：有域名就显示域名；否则按 kind 回落（图片/文件），再否则「纯文字」。
     meta = item.source_domain or _KIND_FALLBACK.get(item.kind, "纯文字")
+    # M2-08：有快照才出现这一行。
+    #
+    # **没有快照 → 空串，不留占位、不加灰字**（PRD M2-08-11）：这样「无快照的
+    # 行」的输出与改动前**逐字相同**，列表里也不会出现「暂无快照」这类噪声
+    # ——存量条目与视频平台条目本来就没有快照，那是设计里的正常状态。
+    #
+    # 三条纪律（都是既有约定，不是本轮新立）：
+    # 1. 零内联 onclick、事件委托（M2-10 §4.4）——这条是纯 `<a href>`，
+    #    **不需要任何 JS**，全页新增 0 行 JS。
+    # 2. 类名不叫 `kb-alert-banner`、不加 `role` 属性：那两个是 E-23 判据 9 的
+    #    grep 依赖，加了会让「首页红条」的检查误判。
+    # 3. 点名区高度见 `.kb-snap` 的 CSS（44px，按用户手指的需求取）。
+    snap = (
+        f'<a class="kb-snap" href="/api/items/{item.id}/snapshot">保存时的原样</a>'
+        if item.has_snapshot
+        else ""
+    )
     return (
         '<div class="row item">'
         f'<div class="item-main"><div class="item-title">{html.escape(title)}</div>'
         f'<div class="item-meta muted">{html.escape(meta)}</div>'
+        # 快照链接在副标题之后、失败块之前（PRD §6.2 的示意图就是这个位置）。
+        # 失败块的三行是「这条坏了」的完整叙事，不该被一个正常态的链接隔断；
+        # 而「有快照」与「有抓取失败」在数据上几乎互斥（快照只在 ok=True 时写）。
+        f"{snap}"
         # 失败通知块放在副标题之后、徽标之前（视觉上跟着这一条走）。
         # 没有失败时 `_failure_block` 返回空串，这一行的输出与今天逐字相同。
         f"{_failure_block(item)}"

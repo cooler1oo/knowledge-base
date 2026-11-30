@@ -25,6 +25,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from kb.extract.normalize import domain_of
+from kb.store import attachments as attachments_store
 from kb.store import domain_rules
 from kb.store import items as items_store
 from kb.store import jobs as jobs_store
@@ -210,6 +211,11 @@ def detail(pool: Pool) -> Handler:
             if item is None:
                 return _error("没有这条", 404)
             job_rows = items_store.item_jobs(conn, item_id)
+            # M2-08-12：附件元数据。**不含 `storageKey`**——那是一个能直接取文件
+            # 的句柄（`/api/media/{key}` 认它），把它放进 JSON 等于把「枚举文件」
+            # 从「库里查」变成「读一个响应」。导出（M4-05）要打包文件本体时按需
+            # 再查，那时才决定要不要露它。
+            attachment_rows = attachments_store.list_for_item(conn, item_id)
 
         return JSONResponse(
             {
@@ -229,6 +235,19 @@ def detail(pool: Pool) -> Handler:
                 ),
                 "props": item.props,
                 "jobs": job_rows,
+                # 永远存在，没有附件时是 `[]`（不是 null、不是省略键）：省略键会
+                # 逼前端写 `data.attachments || []`，而「永远给数组」让「有没有
+                # 附件」变成 `length > 0` 一件事。
+                "attachments": [
+                    {
+                        "id": row.id,
+                        "role": row.role,
+                        "mime": row.mime,
+                        "sizeBytes": row.size_bytes,
+                        "createdAt": row.created_at.isoformat(),
+                    }
+                    for row in attachment_rows
+                ],
             }
         )
 
