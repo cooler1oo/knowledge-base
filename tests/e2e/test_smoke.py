@@ -1,7 +1,7 @@
 """自动生成：`python scripts/e2e_smoke.py` 写入，**请勿手改**。
 
 主链五步：
-1. GET /api/health 返回 200 且 ok 为真
+1. GET /api/health 返回 200 且 dbOk 为真
 2. POST /api/auth/login 返回 200 并下发 Cookie
 3. POST /api/items 存一条文字条目，返回 id
 4. GET /api/items/{id} 能取到刚存的那条
@@ -90,9 +90,24 @@ def session() -> _Session:
 
 
 def test_1_服务在线(session: _Session) -> None:
+    """第 1 步只要求「服务能应答且数据库通」。
+
+    ## 为什么判 `dbOk` 而不是聚合的 `ok`
+
+    `/api/health` 的 `ok` 是三项的与：`dbOk`（库）+ `meiliOk`（搜索）+ `workerOk`
+    （抓取进程）。这条主链的五步**一次都不碰** Meilisearch 与 worker——它们分别
+    影响「搜索能不能用」与「后台任务有没有人跑」，与「登录、存一条、列表看到」
+    无关。
+
+    判 `ok` 的后果是：在没有 Meili/worker 的环境里（本地库 + 本机起服务做冒烟，
+    正是本脚本的用法）第 1 步必红，而后面四步其实全绿——信号是假的，红的是
+    「这台机器没装全家桶」，不是「服务用不了」。真实部署（平板）三项都真，
+    `ok` 自然为真；那种环境用 `--check` 另有一条整体健康断言兜着。
+    """
     status, body = session.request("GET", "/api/health")
     assert status == 200
-    assert isinstance(body, dict) and body.get("ok") is True, body
+    assert isinstance(body, dict), body
+    assert body.get("dbOk") is True, body
 
 
 def test_2_登录成功(session: _Session) -> None:
