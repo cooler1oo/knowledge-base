@@ -330,7 +330,7 @@ class SearchService:
         """
         try:
             rows = self.fallback(query)
-        except Exception as exc:  # noqa: BLE001 兜底路径的任何失败都是「搜不了」
+        except Exception as exc:  # 兜底路径的任何失败都是「搜不了」
             log.exception("兜底检索也失败：%s", exc)
             return SearchResult(mode=SearchMode.UNAVAILABLE, notice=NOTICE_UNAVAILABLE)
         return SearchResult(

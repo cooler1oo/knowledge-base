@@ -47,7 +47,7 @@ def ensure_ai_available() -> None:
     「ImportError: No module named 'httpx'」对他是无信息量的一句话。
     """
     try:
-        import kb.ai.client  # noqa: F401 只验证可导入
+        import kb.ai.client  # 只验证可导入
         import kb.ai.transport  # noqa: F401 同上
     except ImportError as exc:
         sys.stderr.write(
@@ -187,7 +187,7 @@ def _heartbeat_loop(pool: Pool, stop: threading.Event) -> None:
         try:
             with pool.connection() as conn:
                 write_heartbeat(conn, datetime.now(timezone.utc))
-        except Exception:  # noqa: BLE001 心跳失败不该让 worker 退出，库可能只是瞬断
+        except Exception:  # 心跳失败不该让 worker 退出，库可能只是瞬断
             log.exception("心跳写入失败")
 
 
@@ -217,7 +217,7 @@ def main(argv: list[str] | None = None) -> int:
         cleaned = media_persist.clean_incoming(media_stage.media_root)
         if cleaned:
             log.info("清理媒体临时文件 %d 个", cleaned)
-    except Exception:  # noqa: BLE001 启动清理失败不影响 worker 干活
+    except Exception:  # 启动清理失败不影响 worker 干活
         log.exception("媒体临时文件清理失败")
 
     # 先写一次心跳再启动循环：否则最长要等 30 秒 health 才转绿，
@@ -225,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with pool.connection() as conn:
             write_heartbeat(conn, datetime.now(timezone.utc))
-    except Exception:  # noqa: BLE001 起不来也要继续尝试，库可能稍后才可用
+    except Exception:  # 起不来也要继续尝试，库可能稍后才可用
         log.exception("首次心跳失败，继续启动")
 
     hb = threading.Thread(target=_heartbeat_loop, args=(pool, stop), daemon=True)
@@ -284,7 +284,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         cleaned = headless.reap_orphans()
-    except Exception:  # noqa: BLE001 清理遗留目录失败不该阻止 worker 干活
+    except Exception:  # 清理遗留目录失败不该阻止 worker 干活
         log.exception("清理遗留 profile 目录失败（不影响抓取）")
         cleaned = 0
     log.info(

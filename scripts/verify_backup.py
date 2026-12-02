@@ -71,12 +71,12 @@ from pathlib import Path
 # 与 `pyproject.toml` 的 `pythonpath = ["."]` 同一口径。
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from kb.backup import config  # noqa: E402
-from kb.backup.runner import (  # noqa: E402
+from kb.backup import config
+from kb.backup.runner import (
     BackupError,
     require_restic_and_password,
 )
-from kb.backup.verify import (  # noqa: E402
+from kb.backup.verify import (
     COMPARED_TABLES,
     VERIFY_DB_PREFIX,
     VerifyOptions,

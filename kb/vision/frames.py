@@ -328,7 +328,7 @@ def _write_bytes(path: str, data: bytes) -> None:
     """写 JPEG 字节。
 
     **不能用 `cv2.imwrite`**：实测它对中文路径返回 `False` 且文件不存在、
-    不抛异常。本项目目录本身就带中文（`C:/Users/.../知识库`），临时目录也可能带。
+    不抛异常。本项目目录本身就带中文（`C:/我的文档/知识库`），临时目录也可能带。
     用 `open(..., 'wb')` 自己写，Python 的路径处理在三个平台上都正确。
 
     走 `grabber.encode` 拿 bytes 再写，也让「编码」与「落盘」的失败能分开记：

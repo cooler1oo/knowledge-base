@@ -135,7 +135,7 @@ def purge_loop(
     while True:
         try:
             purge_once(pool, indexer)
-        except Exception:  # noqa: BLE001 清扫失败不退出 worker，下一轮再试
+        except Exception:  # 清扫失败不退出 worker，下一轮再试
             log.exception("回收站清扫失败，%s 秒后重试", int(interval_seconds))
 
         if stop.wait(interval_seconds):

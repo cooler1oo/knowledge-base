@@ -27,7 +27,9 @@ jobs:
           ruff check .
           ruff format --check .
       - name: 类型检查
-        run: mypy kb tools
+        # scripts/ 也在范围内：verify_backup.py（备份校验）、kb_alert.py（告警）、
+        # related_tests.py（CI 选测器）出错的后果比产品代码更难发现（报告 §4.3）。
+        run: mypy kb tools scripts
       - name: 架构边界（只有 store 能写库等）
         run: python -m tools.eng_checks --arch
       - name: 文档规则（全量 + P0 覆盖 + 引用检查）
@@ -39,3 +41,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: pytest --cov
+      - name: 覆盖率红线（kb + tools 合计）
+        run: python -m coverage report --fail-under=55
+      - name: 覆盖率红线（只算自建工具 tools/）
+        # 按 include 分口径是 coverage 的原生能力（`fail_under` 只能全局），
+        # kb 与 tools 的可接受水位不同（报告 §7.2 实测 tools 74%）。
+        run: python -m coverage report --include="tools/*" --fail-under=80

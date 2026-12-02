@@ -12,8 +12,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools.doc_checks import check_banned_words, docs_files  # noqa: E402
-from tools.doc_checks.reuse import audit_text, mode_for  # noqa: E402
+from tools.doc_checks import check_banned_words, docs_files
+from tools.doc_checks.reuse import audit_text, mode_for
 
 HEADER = "| 组件 | 候选 | 星数 | 许可 | 结论 | 运行环境 | 理由 |"
 SEP = "| --- | --- | --- | --- | --- | --- | --- |"

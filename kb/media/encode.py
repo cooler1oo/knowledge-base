@@ -319,7 +319,7 @@ class PillowEncoder:
             with Image.open(BytesIO(data)) as image:
                 width, height = int(image.width), int(image.height)
                 fmt = str(image.format or "").upper()
-        except Exception as exc:  # noqa: BLE001 打不开就是「这张图是坏的」
+        except Exception as exc:  # 打不开就是「这张图是坏的」
             if _is_decompression_bomb(exc, Image):
                 raise UnsupportedImageError(
                     "图片太大（超过了单张图片的像素上限）"
@@ -353,7 +353,7 @@ class PillowEncoder:
             image.thumbnail((long_side, long_side), _resampling(Image))
         except EncodeError:
             raise
-        except Exception as exc:  # noqa: BLE001 解码或缩放失败都归为「这张图是坏的」
+        except Exception as exc:  # 解码或缩放失败都归为「这张图是坏的」
             if _is_decompression_bomb(exc, Image):
                 raise UnsupportedImageError(
                     "图片太大（超过了单张图片的像素上限）"
@@ -433,7 +433,7 @@ class PillowEncoder:
             kwargs["optimize"] = True
         try:
             image.save(buf, **kwargs)
-        except Exception as exc:  # noqa: BLE001 编码失败一律当作「这张图用不了」
+        except Exception as exc:  # 编码失败一律当作「这张图用不了」
             raise EncodeError(
                 f"{out_format} 编码失败：{type(exc).__name__}: {exc}"
             ) from exc
@@ -453,7 +453,7 @@ class PillowEncoder:
                 has_alpha = image.mode in {"RGBA", "LA", "PA"} and _has_visible_alpha(
                     image
                 )
-        except Exception as exc:  # noqa: BLE001 任何解码失败都是「这张图用不了」
+        except Exception as exc:  # 任何解码失败都是「这张图用不了」
             raise EncodeError(f"图片解码失败：{type(exc).__name__}: {exc}") from exc
         return width, height, fmt, has_alpha
 
@@ -472,7 +472,7 @@ class PillowEncoder:
             image.thumbnail((long_side, long_side), _resampling(Image))
         except EncodeError:
             raise
-        except Exception as exc:  # noqa: BLE001 解码或缩放失败都归为「这张图用不了」
+        except Exception as exc:  # 解码或缩放失败都归为「这张图用不了」
             raise EncodeError(f"图片预处理失败：{type(exc).__name__}: {exc}") from exc
         return image
 
@@ -534,7 +534,7 @@ class PillowEncoder:
         buf = BytesIO()
         try:
             image.save(buf, format=OUTPUT_FORMAT, quality=quality, optimize=True)
-        except Exception as exc:  # noqa: BLE001 编码失败一律当作「这张图用不了」
+        except Exception as exc:  # 编码失败一律当作「这张图用不了」
             raise EncodeError(f"JPEG 编码失败：{type(exc).__name__}: {exc}") from exc
         return buf.getvalue()
 

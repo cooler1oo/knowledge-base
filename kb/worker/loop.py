@@ -235,7 +235,7 @@ def run_once(
                     item_id,
                     job_id,
                 )
-        except Exception as exc:  # noqa: BLE001 单条坏数据不能打死整个 worker
+        except Exception as exc:  # 单条坏数据不能打死整个 worker
             reason = f"{type(exc).__name__}: {exc}"
             log.exception("步骤执行异常 item=%s job=%s step=%s", item_id, job_id, step)
             jobs_store.mark_failed(conn, job_id, reason)
@@ -265,14 +265,14 @@ def run_forever(
     while True:
         try:
             handled = run_once(pool, extractor, ai_client, media_stage, indexer)
-        except Exception:  # noqa: BLE001 数据库级异常记一笔再继续，不让进程退出
+        except Exception:  # 数据库级异常记一笔再继续，不让进程退出
             log.exception("worker 单轮失败，2 秒后重试")
             handled = True  # 避免立刻进入 sleep=False 的紧循环
 
         if on_tick is not None:
             try:
                 on_tick()
-            except Exception:  # noqa: BLE001 心跳写失败不该影响干活
+            except Exception:  # 心跳写失败不该影响干活
                 log.exception("心跳写入失败")
 
         if not handled:

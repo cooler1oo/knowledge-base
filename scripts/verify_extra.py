@@ -23,8 +23,11 @@ class Hub:
 
 def peak_rss_mb() -> float:
     """取本进程峰值内存（Linux ru_maxrss 单位是 KB）。"""
-    usage = resource.getrusage(resource.RUSAGE_SELF)
-    return usage.ru_maxrss / 1024.0
+    # `resource` 是 POSIX 专有模块：Linux typeshed 有 getrusage/RUSAGE_SELF，
+    # Windows 没有。两个平台都跑 mypy，所以两个 ignore 都要写（与
+    # kb/extract/headless.py 的 os.killpg 同一类问题，见 HANDOFF §3）。
+    usage = resource.getrusage(resource.RUSAGE_SELF)  # type: ignore[attr-defined, unused-ignore]
+    return float(usage.ru_maxrss) / 1024.0
 
 
 async def timed_extract(url: str, label: str) -> dict:

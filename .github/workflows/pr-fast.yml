@@ -24,7 +24,7 @@ jobs:
           ruff check .
           ruff format --check .
       - name: 类型检查
-        run: mypy kb tools
+        run: mypy kb tools scripts
       - name: 架构边界（只有 store 能写库等）
         run: python -m tools.eng_checks --arch
       - name: 文档规则（只查这次改动的文档）

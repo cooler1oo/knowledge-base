@@ -47,7 +47,7 @@ async def _json_body(request: Request) -> dict[str, Any]:
     """请求体必须是 JSON 对象。非 JSON 与非对象都归为 400，不是 500。"""
     try:
         payload = await request.json()
-    except Exception as exc:  # noqa: BLE001 解析失败一律当「请求体不合法」，原始异常对调用方无意义
+    except Exception as exc:  # 解析失败一律当「请求体不合法」，原始异常对调用方无意义
         raise ValueError("请求体必须是 JSON") from exc
     if not isinstance(payload, dict):
         raise ValueError("请求体必须是 JSON 对象")

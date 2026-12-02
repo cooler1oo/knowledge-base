@@ -206,7 +206,7 @@ def store_media(
                 SkippedMedia(role=spec.role, url=spec.url, reason=exc.reason)
             )
             continue
-        except Exception as exc:  # noqa: BLE001 单条媒体的任何异常都不能让其余丢
+        except Exception as exc:  # 单条媒体的任何异常都不能让其余丢
             # **为什么这一条不能省**：`check_url` 的契约是永不抛，但
             # `downloader.get` / `encoder.normalize` 是注入的实现，任何一个
             # 都可能抛没被包成 `_Skip` 的异常。少了这条兜底，一次意外异常会
@@ -297,7 +297,7 @@ def _encode_upload(
         )
     except EncodeError:
         raise
-    except Exception as exc:  # noqa: BLE001 编码器实现抛非预期异常也要有明确收口
+    except Exception as exc:  # 编码器实现抛非预期异常也要有明确收口
         raise EncodeError(f"图片处理失败（{type(exc).__name__}: {exc}）") from exc
 
 
@@ -311,7 +311,7 @@ def _encode_download(
         )
     except EncodeError:
         raise
-    except Exception as exc:  # noqa: BLE001 同上
+    except Exception as exc:  # 同上
         raise EncodeError(f"图片处理失败（{type(exc).__name__}: {exc}）") from exc
 
 
@@ -456,7 +456,7 @@ def write_bytes(media_root: Path, key: str, data: bytes) -> None:
 
     写盘用 `open(path, "wb")` 而不是任何外部库：`kb/vision/grab.py` 记录了
     `cv2.imwrite` 对中文路径返回 `False` 且不抛异常的实测，本项目目录本身就带
-    中文（`C:/Users/.../知识库`）。
+    中文（`C:/我的文档/知识库`）。
 
     失败抛 `OSError`（磁盘满 / 只读 / 权限）。**与 `_Skip` 的区别是有意的**：
     worker 要把写盘失败降级成「这条跳过」，所以 `_one` 把它收成 `_Skip`；
@@ -643,7 +643,7 @@ class Spool:
         if self._handle is not None:
             try:
                 self._handle.close()
-            except OSError:  # noqa: BLE001 关不掉也不影响删除，下面照样 unlink
+            except OSError:  # 关不掉也不影响删除，下面照样 unlink
                 log.debug("临时文件句柄关闭失败：%s", self.path)
             self._handle = None
         _unlink_quietly(self.path)
@@ -748,7 +748,7 @@ def _one(
 def _unlink_quietly(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
-    except OSError:  # noqa: BLE001 清理失败不影响结论，残留由启动清理回收
+    except OSError:  # 清理失败不影响结论，残留由启动清理回收
         log.debug("临时文件清理失败：%s", path)
 
 
@@ -786,7 +786,7 @@ def clean_incoming(media_root: Path) -> int:
                 else:
                     entry.unlink()
                 removed += 1
-            except OSError:  # noqa: BLE001 单个残留删不掉就留着，下一次再试
+            except OSError:  # 单个残留删不掉就留着，下一次再试
                 continue
     except OSError:
         return removed

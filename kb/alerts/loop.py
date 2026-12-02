@@ -204,7 +204,7 @@ def run_once(
     # ③ 六项检查（② 的跨项门控在 produce 内部）。
     try:
         findings = produce(probes)
-    except Exception as exc:  # noqa: BLE001 produce 内部已逐项兜底，这里是最后防线
+    except Exception as exc:  # produce 内部已逐项兜底，这里是最后防线
         log.exception("告警检查阶段整体失败，本轮只记录不通知")
         return CycleReport(errors=[f"检查阶段失败（{type(exc).__name__}: {exc}）"])
 
@@ -212,7 +212,7 @@ def run_once(
     state = load_state(state_path)
     try:
         decision = decide(findings, state, moment)
-    except Exception as exc:  # noqa: BLE001 纯函数不该抛，抛了说明状态文件里是脏数据
+    except Exception as exc:  # 纯函数不该抛，抛了说明状态文件里是脏数据
         log.exception("告警决策阶段失败，本轮不通知")
         return CycleReport(
             findings=findings,
@@ -265,7 +265,7 @@ def run_once(
         new_state = next_state(state, decision, findings, moment)
         if new_state != state:
             save_state(new_state, state_path)
-    except Exception as exc:  # noqa: BLE001 写状态失败只影响下一轮的抑制判断
+    except Exception as exc:  # 写状态失败只影响下一轮的抑制判断
         errors.append(f"抑制状态写盘失败（{type(exc).__name__}: {exc}）")
         log.exception("抑制状态写盘失败：下一轮可能重复通知，但告警本身不受影响")
 
@@ -331,7 +331,7 @@ def alert_loop(
     while True:
         try:
             run_once(store, probes, notifier, state_path=state_path)
-        except Exception:  # noqa: BLE001 双层兜底的第二层，节拍必须活着
+        except Exception:  # 双层兜底的第二层，节拍必须活着
             log.exception("告警节拍出错，%d 秒后继续", int(interval))
         if stop.wait(interval):
             return

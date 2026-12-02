@@ -369,7 +369,7 @@ def _download_media(
 
     try:
         result = media_stage.run(specs, item_id=item_id)
-    except Exception:  # noqa: BLE001 媒体阶段整段异常不污染 jobs，见 docstring
+    except Exception:  # 媒体阶段整段异常不污染 jobs，见 docstring
         log.exception("媒体阶段异常 item=%s", item_id)
         items_store.set_media_props(
             conn,
@@ -488,7 +488,7 @@ def _write_snapshot(
 
         try:
             inserted = attachments_store.add_snapshot(conn, item_id, blob=blob)
-        except Exception as exc:  # noqa: BLE001 写行失败只记原因，见 docstring
+        except Exception as exc:  # 写行失败只记原因，见 docstring
             log.exception("快照落库失败 item=%s key=%s", item_id, blob.storage_key)
             items_store.set_snapshot_error(
                 conn,
@@ -506,7 +506,7 @@ def _write_snapshot(
             blob.size_bytes,
             inserted,
         )
-    except Exception:  # noqa: BLE001 一个附件存不下不该让条目失败
+    except Exception:  # 一个附件存不下不该让条目失败
         log.exception("快照写入异常 item=%s", item_id)
         items_store.set_snapshot_error(
             conn, item_id, "快照写入异常（详见 worker 日志）"
@@ -682,7 +682,7 @@ def _apply_summarize_outcome(
         # 记账失败不让任务失败——重跑会再花一次钱。
         try:
             runtime.record_usage(conn, config, usage=outcome.usage, now=now)
-        except Exception:  # noqa: BLE001 记账失败不该让摘要变成失败任务
+        except Exception:  # 记账失败不该让摘要变成失败任务
             log.exception("记账失败 item=%s job=%s", item_id, job_id)
 
         items_store.apply_summary(conn, item_id, outcome.summary, choice.basis)

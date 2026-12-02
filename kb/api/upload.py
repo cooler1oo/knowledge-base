@@ -564,7 +564,7 @@ def _finish(
                 primary_media=primary_media,
                 step=UPLOAD_STEP,
             )
-    except Exception:  # noqa: BLE001 写库失败要回 500 并留日志，不能谎报成功
+    except Exception:  # 写库失败要回 500 并留日志，不能谎报成功
         log.exception("上传落库失败 item=%s key=%s（孤儿文件待 R9 清理）", item_id, key)
         return _error(_MSG_SAVE_FAILED, 500)
 

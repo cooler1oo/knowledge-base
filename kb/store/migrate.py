@@ -121,7 +121,7 @@ def apply_one(conn: pg8000.native.Connection, migration: Migration) -> None:
             v=migration.version,
         )
         conn.run("commit")
-    except Exception as exc:  # noqa: BLE001 rollback 失败不该掩盖原始错误
+    except Exception as exc:  # rollback 失败不该掩盖原始错误
         try:
             conn.run("rollback")
         except Exception:  # noqa: BLE001 rollback 失败不该掩盖原始错误

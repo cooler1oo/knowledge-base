@@ -43,8 +43,8 @@ from pathlib import Path
 # 允许从仓库根直接跑：`python scripts/probe_frames_vision.py`
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from kb.vision.frames import DEFAULT_MAX_FRAMES, extract_frames  # noqa: E402
-from kb.vision.models import FrameSet, VideoUnreadable  # noqa: E402
+from kb.vision.frames import DEFAULT_MAX_FRAMES, extract_frames
+from kb.vision.models import FrameSet, VideoUnreadable
 
 
 def build_parser() -> argparse.ArgumentParser:

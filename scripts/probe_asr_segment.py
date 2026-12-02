@@ -32,8 +32,8 @@ from pathlib import Path
 # 允许从仓库根直接跑：`python scripts/probe_asr_segment.py`
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from kb.asr.decode import SherpaDecoder, transcribe  # noqa: E402
-from kb.asr.segment import DEFAULT_WINDOW_SEC  # noqa: E402
+from kb.asr.decode import SherpaDecoder, transcribe
+from kb.asr.segment import DEFAULT_WINDOW_SEC
 
 SR = 16000
 

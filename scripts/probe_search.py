@@ -441,15 +441,15 @@ def main() -> int:
             'tags = "营销" AND tags = "运营"',
         ),
     ]:
-        status, res = call(
+        status, payload = call(
             "POST",
             f"/indexes/{INDEX}/search",
             {"q": "", "limit": 10, "filter": flt},
         )
-        if not isinstance(res, dict):
-            print(f"  {label:<40}ERR {status} {res}")
+        if not isinstance(payload, dict):
+            print(f"  {label:<40}ERR {status} {payload}")
             continue
-        ids = [h.get("id") for h in res.get("hits", [])]
+        ids = [h.get("id") for h in payload.get("hits", [])]
         print(f"  {label:<40}{ids}")
 
     # ── processingTimeMs 的 P95 ────────────────────────────────

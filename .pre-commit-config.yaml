@@ -22,9 +22,9 @@ repos:
         # 隔离环境里只有 mypy，没有 bcrypt/starlette/pg8000，这些库会退化成 Any，
         # 于是 `return bcrypt.hashpw(...).decode()` 被判「返回 Any」——假红。
         # 2026-11-27 实测：本地（有 bcrypt，py.typed）通过，钩子隔离环境报 2 处。
-        entry: python -m mypy kb tools
+        entry: python -m mypy kb tools scripts
         language: system
-        files: ^(kb|tools)/.*\.py$
+        files: ^(kb|tools|scripts)/.*\.py$
         pass_filenames: false
       - id: arch-boundaries
         name: 架构边界（只有 store 能写库等）

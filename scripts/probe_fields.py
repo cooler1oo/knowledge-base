@@ -63,7 +63,7 @@ async def probe(url: str, label: str) -> dict:
     with open(out, "w", encoding="utf-8") as fh:
         json.dump(data, fh, ensure_ascii=False, indent=2)
     print(f"原始数据已存: {out}", flush=True)
-    return data
+    return dict(data)
 
 
 async def main() -> int:

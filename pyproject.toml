@@ -127,7 +127,20 @@ extend-exclude = ["docs/**", "deliverables/**"]
 
 [tool.ruff.lint]
 # T20 = 禁 print。产品代码要用日志，print 只会进 stdout 没人收。
-select = ["E4", "E7", "E9", "F", "I", "T20", "BLE001"]
+# RUF100 = 未使用的 noqa。若将来把 BLE001 移出 select，现有 `# noqa: BLE001`
+# 就会变成死注释且无人发现——那等于规则被悄悄关掉（报告 §4.2）。
+# S（bandit）/ B（bugbear）**本轮不启用**，只做了告警量实测（见
+# docs/tech/2026-12-02-验证体系修复设计.md 的「告警量实测」一节）：
+# 产品代码 56 条里 S101（assert）11 条、S608（字符串拼 SQL）9 条、S108（/tmp）9 条。
+# 一次性阻断会让人习惯性忽略红灯，那与 F-08 是同一个坑，分批再上。
+select = ["E4", "E7", "E9", "F", "I", "T20", "BLE001", "RUF100"]
+
+# 这些码在代码里被写进 `# noqa:` 当**意图标记**（「我知道这里碰了私有成员」
+# 「这里起子进程是故意的」），但对应规则族本轮没启用。不声明成 external，
+# RUF100 会把 80 处 SLF001 之类全部报成「多余 ignore」，人就只能靠删掉意图标记
+# 来消灭告警——那等于把「为什么这样做」的注释一起删掉。
+# external 的含义是「这个码我知道、现在故意不开」，RUF100 因此只报**真多余**的。
+external = ["SLF001", "ANN001", "S603", "SIM115", "S101", "N802", "B017"]
 
 [tool.ruff.lint.per-file-ignores]
 # CLI 入口的输出就是 print，这是它们的职责，不是违规
@@ -138,7 +151,9 @@ select = ["E4", "E7", "E9", "F", "I", "T20", "BLE001"]
 # 类型检查：这一层只保证「明显的空值与类型错用」能被拦下。
 # pg8000 没有官方 stub，故 ignore_missing_imports；等上游有了再收紧。
 [tool.mypy]
-python_version = "3.10"
+# 与 CI 的 `actions/setup-python`（3.12）对齐。写 3.10 时 mypy 按 3.10 的语法能力
+# 判断：既可能漏掉 3.11+ 新语法的误用，也可能对 3.10 不支持的特性误报（报告 §4.3）。
+python_version = "3.12"
 ignore_missing_imports = true
 check_untyped_defs = true
 # 函数必须写注解。不开这条时，新代码可以整篇不写类型而照样通过——
@@ -156,7 +171,11 @@ warn_unused_ignores = true
 exclude = ["^docs/", "^demo/"]
 
 [tool.coverage.run]
-source = ["kb"]
+# `tools/` 是本项目**自建**的规范工具（arch / git_rules / doc_checks / task_table），
+# 没有任何第三方工具兜底。它不在口径内时，`pg_coverage_note` 整个函数 0 覆盖、
+# 两个 `__main__.py` 0 覆盖，都没有人知道（报告 §7.2）。阈值按目录分开设：
+# `coverage report --include="tools/*" --fail-under=…`，不与 `kb` 混算。
+source = ["kb", "tools"]
 omit = ["kb/store/migrate.py"]  # 迁移器的主体逻辑在真库里跑，单测覆盖不到
 
 [tool.coverage.report]

@@ -214,7 +214,7 @@ class BackupScheduler:
             )
             self._log_failure(exc)
             return False
-        except Exception as exc:  # noqa: BLE001 非预期异常同样不该让 worker 退出
+        except Exception as exc:  # 非预期异常同样不该让 worker 退出
             wrapped = BackupError("unexpected", f"{type(exc).__name__}: {exc}")
             self._state = record_failure(
                 wrapped, options=self.options, state=self._state, now=moment
@@ -270,7 +270,7 @@ def backup_loop(
     while True:
         try:
             engine.tick()
-        except Exception:  # noqa: BLE001 tick 内部的兜底再兜一层，节拍必须活着
+        except Exception:  # tick 内部的兜底再兜一层，节拍必须活着
             log.exception("备份节拍出错，%d 秒后继续", int(tick_seconds))
         if stop.wait(tick_seconds):
             return

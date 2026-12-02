@@ -263,7 +263,7 @@ def _start_alert_loop(
                 "告警仍写库 + 日志 + 首页红条 + GET /api/alerts）"
             )
         return thread
-    except Exception:  # noqa: BLE001 告警装配失败不该阻止 api 提供网页
+    except Exception:  # 告警装配失败不该阻止 api 提供网页
         log.exception("告警节拍装配失败，api 继续运行（告警功能不可用）")
         return None
 

@@ -23,7 +23,9 @@ SAMPLE_RATE = 16000
 
 
 def peak_rss_mb() -> float:
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0
+    # 同 verify_extra：POSIX 专有，两个平台的 typeshed 不同。
+    usage = resource.getrusage(resource.RUSAGE_SELF)  # type: ignore[attr-defined, unused-ignore]
+    return float(usage.ru_maxrss) / 1024.0
 
 
 def extract_audio() -> tuple[int, float]:
@@ -40,7 +42,9 @@ def extract_audio() -> tuple[int, float]:
     resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
     chunks: list[np.ndarray] = []
     for frame in container.decode(stream):
-        for out in resampler.resample(frame):
+        # container 已按 audio stream 打开，迭代出的就是 AudioFrame；
+        # PyAV 的 decode() 签名是三者联合，只能在这里收口。
+        for out in resampler.resample(frame):  # type: ignore[arg-type]
             chunks.append(out.to_ndarray().reshape(-1))
     # 冲刷重采样器
     for out in resampler.resample(None):
@@ -126,8 +130,8 @@ def main() -> int:
         "text_len": len(text),
         "text_head": text[:300],
     }
-    with open("/tmp/asr_result.json", "w", encoding="utf-8") as f:
-        json.dump(out, f, ensure_ascii=False, indent=2)
+    with open("/tmp/asr_result.json", "w", encoding="utf-8") as fh:
+        json.dump(out, fh, ensure_ascii=False, indent=2)
     print("\n结果已存 /tmp/asr_result.json")
     return 0
 

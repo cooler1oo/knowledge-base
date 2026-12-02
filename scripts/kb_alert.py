@@ -41,14 +41,14 @@ from pathlib import Path
 # 允许直接从仓库根跑（与 `scripts/backup_kb.py` 同一做法）。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from kb.alerts import checks, config, loop, notify, policy  # noqa: E402
-from kb.alerts.state import load_state  # noqa: E402
-from kb.api import health  # noqa: E402
-from kb.api.app import PooledAlertStore  # noqa: E402
-from kb.backup import state as backup_state  # noqa: E402
-from kb.store import alerts as alerts_store  # noqa: E402
-from kb.store.config import PgConfig  # noqa: E402
-from kb.store.db import Pool  # noqa: E402
+from kb.alerts import checks, config, loop, notify, policy
+from kb.alerts.state import load_state
+from kb.api import health
+from kb.api.app import PooledAlertStore
+from kb.backup import state as backup_state
+from kb.store import alerts as alerts_store
+from kb.store.config import PgConfig
+from kb.store.db import Pool
 
 #: 两个 worker 阈值的展示文案。**必须同时打印两个口径**（设计 §4.4）：
 #: 只打印一个会让读的人以为另一个写错了。
@@ -146,8 +146,8 @@ def _cmd_status(args: argparse.Namespace) -> int:
             print("  0 条")
         else:
             print(f"  {total} 条，最严重级别：{worst}")
-            for kind, count in sorted(by_kind.items()):
-                print(f"    {kind:<15} {count} 条")
+            for alert_kind, count in sorted(by_kind.items()):
+                print(f"    {alert_kind:<15} {count} 条")
     except Exception as exc:  # noqa: BLE001 只读命令，库挂了要如实报告而不是崩
         print(f"  查不到（库不可达：{type(exc).__name__}: {exc}）")
         print("  ⚠ 库挂了正是 db_down 这条告警的场景；它的记录只在日志与邮箱里。")

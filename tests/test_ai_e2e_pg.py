@@ -733,11 +733,27 @@ def test_补齐配置后任务被领取并成功_E4(conn):
 
 @pytest.mark.pg
 def test_预算超限零请求且推到下月_D3(conn):
+    """D3：本月已花 0.999 / 预算 1 → 不得发请求，任务推到下月。
+
+    ## 月份键必须取自数据库的 `now()`，不能写死
+
+    第一版写死 `ai_usage_2026-11`，这是一颗**日历炸弹**：worker 的闸门用
+    `_db_now(conn)`（库的 `now()`，PRC）算月份键，一到 2026-12-01 就变成读
+    `ai_usage_2026-12`（空）→ 花费 0 → 预算没超 → 真的发出请求 →
+    `assert client.calls == 0` 变红，而**产品代码一行没错**。
+
+    这类炸弹只在真库上炸（`@pytest.mark.pg`，本机跳过），所以本机全绿说明不了
+    什么。`tests/test_calendar_bomb.py` 是它的机器守卫。
+    """
     from kb.store import settings as settings_store
+    from kb.store import usage as usage_store
 
     _config(conn)
     settings_store.set_value(conn, "ai_budget_cny", 1)
-    settings_store.set_value(conn, "ai_usage_2026-11", {"calls": 1, "cny": 0.999})
+    # 与 worker 的 `_db_now(conn)` 同源：库的 now() → 同一个月份键
+    db_now = conn.run("select now()")[0][0]
+    month = usage_store.month_key(db_now)  # type: ignore[arg-type]
+    settings_store.set_value(conn, f"ai_usage_{month}", {"calls": 1, "cny": 0.999})
     item_id = _new_item(conn, title="标题", content_text="字" * 200)
     _enqueue(conn, item_id, "summarize")
     client = _Client()
