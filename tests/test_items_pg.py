@@ -18,6 +18,11 @@ from kb.store import jobs as jobs_store
 from kb.store.db import connect
 from kb.store.migrate import discover, migrate
 
+# 文件级标记：本文件 10 条全部走 `pg_cfg` / `fresh_db`，漏了它 `-m pg` 选不到
+# 这里任何一条（报告 F-05：全量 297 条而 `-m pg` 只选到 270 条，差 28 条 = 本文件
+# 的 10 条 + test_store_pg.py 的 18 条）。
+pytestmark = pytest.mark.pg
+
 
 @pytest.fixture(scope="session")
 def fresh_db(pg_cfg):

@@ -348,11 +348,15 @@ def test_真库_空tag_ids删掉旧AI标签_A5(pg_conn, pg_item):
     assert _ai_tag_rows(pg_conn, pg_item) == []
 
 
-@pytest.mark.pg
-def test_真库_重复传同一id不报错():
-    """（防御性）校验层已去重，这里再传两次也不能因主键冲突失败。"""
-    # 用假连接即可：真库上这条会命中 on conflict do nothing，
-    # 但需要 fixture 配合，断言的价值主要在 SQL 形状上（上面的用例已覆盖）。
+def test_重复传同一id不报错_用假连接验SQL形状():
+    """（防御性）校验层已去重，这里再传两次也不能因主键冲突失败。
+
+    **这条原来打了 `@pytest.mark.pg`，是个误标**（`tests/test_pg_marker_audit.py`
+    的差集 B 抓出来的）：它的连接是 `_Recorder`（假连接），根本不碰数据库，只有
+    SQL 形状可断言。误标会让 `-m pg` 的条数虚高，看起来「真库多验了一条」——
+    正是 F-05 那类「条数涨了但没验到东西」的错觉。所以去掉标记，并把名字里的
+    「真库」也去掉：它不是真库用例。
+    """
     conn = _Recorder()
     tags_store.replace_ai_tags(conn, 1, (5, 5))
     assert "on conflict do nothing" in conn.seen[1].lower()

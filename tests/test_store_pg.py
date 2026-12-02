@@ -1,7 +1,15 @@
-"""真库集成测试：12 张表是否真的建出来、8 类约束是否真的生效。
+"""真库集成测试：白名单里的表是否真的建出来、8 类约束是否真的生效。
 
 连不上 Postgres 时整个模块 skip（见 tests/conftest.py）。
 在平板上跑：KB_PG_HOST=127.0.0.1 KB_PG_USER=u0_a201 python -m pytest tests/test_store_pg.py -q
+
+## 本文件的所有断言都**派生自目录/库**，不写死数字
+
+2026-11-30 的审查发现三处陈旧断言（写死 4 个迁移 / 12 张表），而现场实际是
+6 个 `.sql` / 13 张表。它们之所以能陈旧两年，是因为本文件**零 `pg` 标记**——
+`-m pg` 选不到它（报告 F-05：全量 297 条，`-m pg` 只选到 270 条）。所以本文件
+补了文件级标记，同时把「写死数字」换成「从 `discover()` 与 `TABLES` 派生」：
+数字会变，目录与库是事实。
 """
 
 from __future__ import annotations
@@ -11,6 +19,11 @@ import pytest
 
 from kb.store.db import connect
 from kb.store.migrate import TABLES, discover, migrate, status
+
+# 文件级标记：这 18 条全部走 `pg_cfg` / `fresh_db`，没有一条是静态断言。
+# 漏了它，`-m pg`（设计文档里的验收命令）就选不到本文件——「真库 270 passed」
+# 从来没有包含这里的任何一条。
+pytestmark = pytest.mark.pg
 
 
 @pytest.fixture(scope="session")
@@ -61,10 +74,11 @@ def _new_item(conn, kind: str = "article") -> int:
 
 
 def test_first_run_applies_every_version(fresh_db):
-    assert [m.version for m in fresh_db] == [1, 2, 3, 4]
+    """版本数派生自迁移目录：加一个 `.sql` 不需要改这条断言。"""
+    assert [m.version for m in fresh_db] == list(range(1, len(discover()) + 1))
 
 
-def test_twelve_tables_exist(pg_cfg, fresh_db):
+def test_whitelisted_tables_all_exist(pg_cfg, fresh_db):
     conn = connect(pg_cfg)
     try:
         rows = conn.run("select tablename from pg_tables where schemaname = 'public'")
@@ -84,21 +98,44 @@ def test_second_run_changes_nothing(pg_cfg, fresh_db):
     finally:
         conn.close()
     assert again == []
-    assert before == after == 4
+    assert before == after == len(discover())
 
 
 def test_status_reports_complete(pg_cfg, fresh_db):
+    """`status()` 的四个数与**直连 SQL 读到的库事实**对得上。
+
+    ## 为什么期望值用直连 SQL，而不是再调一次 `status()`
+
+    拿 `status()` 的输出当期望值，等于「自己验自己」：函数里少算一张表，
+    断言也跟着少算，两边一起错、一起绿。所以这里三条都自己查库：
+
+    * `schema_migrations` 的 `count(*)` 与 `max(version)`；
+    * `pg_tables` 里**白名单内**的表数（`any(:names)` 而不是数全部表：
+      库里可能有非本项目的表）；
+    * `pending` 只能是 0（刚跑完迁移）。
+
+    数字一个都不写死：迁移目录是事实，`TABLES` 元组是事实。
+    """
+    migrations = discover()
     conn = connect(pg_cfg)
     try:
-        result = status(conn, discover())
+        result = status(conn, migrations)
+        applied = int(conn.run("select count(*) from schema_migrations")[0][0])
+        version = int(conn.run("select max(version) from schema_migrations")[0][0])
+        tables = int(
+            conn.run(
+                "select count(*) from pg_tables"
+                " where schemaname = 'public' and tablename = any(:names)",
+                names=list(TABLES),
+            )[0][0]
+        )
     finally:
         conn.close()
-    assert result == {
-        "schema_version": 4,
-        "applied": 4,
-        "pending": 0,
-        "tables": 12,
-    }
+
+    assert result["pending"] == 0
+    assert result["schema_version"] == version == len(migrations)
+    assert result["applied"] == applied == len(migrations)
+    assert result["tables"] == tables == len(TABLES)
 
 
 def test_eight_preset_kinds(conn):
