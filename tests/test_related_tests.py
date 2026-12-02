@@ -48,17 +48,34 @@ def test_非py映射表写在模块级常量里() -> None:
 # ── 2. 空集不再是成功 ────────────────────────────────────────
 
 
-def test_只改文档选出0个测试() -> None:
+def test_只改文档选出文档规则那两组() -> None:
+    """文档不是「没有测试可跑」：它本身就是被断言检查的输入。
+
+    这条原来断言 `targets == []`，把「只改文档选出 0 个」写成了规格。但 CI 把
+    「选出 0 个」判成失败（防 F-06 那种「改迁移却零测试还绿灯」），于是两条
+    规格互相打架——**只改文档的 PR 永远红**。2026-12-02 实测撞上：PR #2 的
+    fast 检查死在「改动命中 0 类规则、选出 0 个测试」。
+
+    文档里被检查的东西是实打实的：`test_doc_rules` 读 `docs/**` 判禁用词与复用
+    调研表，`test_no_harness_binding` 扫 `AGENTS.md` / `HANDOFF.md`。改了它们
+    就该跑这两组。
+    """
     targets, hits = related.select_targets(["docs/prd/2026-01-01-新需求.md"])
-    assert targets == []
-    assert hits == []
+    assert sorted(targets) == sorted(related.DOC_TARGETS)
+    assert "tests/test_doc_rules.py" in targets
+    assert hits, "命中规则说明不能为空——否则 CI 日志里看不出为什么跑这些"
 
 
 def test_空集退出码是2(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """`return 0` 是旧行为；现在是 2，并打印「选出 0 个」。"""
-    monkeypatch.setattr(related, "git", lambda *a: "docs/prd/2026-01-01-x.md\0")
+    """`return 0` 是旧行为；现在是 2，并打印「选出 0 个」。
+
+    输入必须真的是「命中不了任何规则」的那一类：`.md` 现在映射到文档规则那两组，
+    不再是空集（2026-12-02 改）。这里用一个既不是 `.py`、也不是 `.sql` / 文档、
+    也不在 `RUN_ALL_FILES` 里的后缀。
+    """
+    monkeypatch.setattr(related, "git", lambda *a: "notes/2026-01-01-draft.txt\0")
     assert related.main([]) == related.EXIT_EMPTY == 2
     out = capsys.readouterr().out
     assert "选出 0 个测试" in out
