@@ -9,7 +9,11 @@
 - 改了 `.sql` 迁移 → 跑全部「夹具链触达 `pg_cfg`」的测试文件（`PATH_RULES`）
 - 改了依赖、配置、conftest.py、`__init__.py`、CI 文件、`layer_rules.toml`、`deploy/`
   → 影响面说不清，跑全部快测试
-- 只改了文档之类 → **选出 0 个测试，退出码 2**（不是成功）
+- 改了文档（`.md` / `.mermaid` / AGENTS.md / HANDOFF.md）→ 跑文档规则与去绑定那两组
+  （`DOC_TARGETS`）。文档本身就是被断言的输入：`test_doc_rules` 检查禁用词与
+  复用调研表，`test_no_harness_binding` 扫 AGENTS.md 与 HANDOFF.md 里的私有绑定。
+  不选它们等于「改了被判据检查的东西，却不跑判据」。
+- 其余非 py 且没命中任何规则 → **选出 0 个测试，退出码 2**（不是成功）
 慢测试（`@pytest.mark.slow`，或文件里写 `pytestmark = pytest.mark.slow`）一律不跑，
 留给 ③。不依赖任何第三方库，src/ 布局和平铺布局都能用，认得相对导入。
 
@@ -83,6 +87,18 @@ MARK_EXPR = f"not external and not {SLOW_MARK}"
 #: 非 `.py` 改动的映射：扩展名 → 「该跑哪一类测试」。值目前只有 `pg` 一类，
 #: 真值表在 `tools/eng_checks/pg_index.py`（避免 scripts 依赖 pytest）。
 PATH_RULES: dict[str, str] = {".sql": "pg"}
+
+#: 文档类改动要跑的测试。**为什么不是「0 个测试」**：
+#: 文档本身就是这两组用例的输入——`test_doc_rules` 读 `docs/**` 判禁用词与复用
+#: 调研表，`test_no_harness_binding` 扫 `AGENTS.md` / `HANDOFF.md` 里的私有绑定。
+#: 只改文档却选出 0 个，等于「改了被判据检查的东西，却不跑判据」；而 CI 又把 0
+#: 个判成失败，于是**只改文档的 PR 永远红**（2026-12-02 实测：PR #2 的 fast 检查
+#: 就是死在「改动命中 0 类规则、选出 0 个测试」）。
+DOC_SUFFIXES = {".md", ".mermaid"}
+DOC_TARGETS: tuple[str, ...] = (
+    "tests/test_doc_rules.py",
+    "tests/test_no_harness_binding.py",
+)
 
 #: 退出码：空集与「选了但全被过滤」都不再是成功。
 EXIT_EMPTY = 2
@@ -207,6 +223,18 @@ def select_targets(changed: Sequence[str]) -> tuple[list[str], list[str]]:
         return targets, hits
 
     selected: set[str] = set()
+
+    # 文档改动 → 文档规则与去绑定那两组（它们把文档当输入来断言）
+    doc_matched = [
+        f
+        for f in changed
+        if Path(f).suffix in DOC_SUFFIXES or Path(f).name in {"AGENTS.md", "HANDOFF.md"}
+    ]
+    if doc_matched:
+        selected.update(DOC_TARGETS)
+        hits.append(
+            f"文档 {len(doc_matched)} 个 → 文档规则/去绑定用例 {len(DOC_TARGETS)} 个"
+        )
 
     # 非 .py 的映射：改 .sql → 跑全部真库测试文件
     for suffix, kind in PATH_RULES.items():
