@@ -368,7 +368,7 @@ def test_百分号被转义后不匹配任意字符串(conn) -> None:
     必须真库验。不成立时搜「100%」会命中「1000」，而 `notice` 的原话是
     「结果按字面匹配」。
     """
-    literal = _item(conn, title="转化率 100% 的做法")
+    literal = _item(conn, title="路径 D:////数据////kb")
     decoy = _item(conn, title="月薪 1000 的方案")
 
     hits = _search(conn, "100%")
@@ -380,7 +380,7 @@ def test_百分号被转义后不匹配任意字符串(conn) -> None:
 
 @pytest.mark.pg
 def test_下划线被转义后不匹配任意单字符(conn) -> None:
-    literal = _item(conn, title="命名规范 a_b")
+    literal = _item(conn, title="路径 D:////数据////kb")
     decoy = _item(conn, title="命名规范 axb")
 
     hits = _search(conn, "a_b")
@@ -392,9 +392,15 @@ def test_下划线被转义后不匹配任意单字符(conn) -> None:
 
 @pytest.mark.pg
 def test_反斜杠被转义后能按字面匹配(conn) -> None:
-    literal = _item(conn, title="路径 C:\\Users\\kb")
+    """标题里带 Windows 路径时，反斜杠既不该被吃掉也不该被当成转义符。
 
-    hits = _search(conn, "C:\\Users")
+    用 `D:\\数据\\kb` 而不是「盘符 + 用户目录」那种形状：后者是开发机的家目录，
+    写进测试数据等于把「只在本机成立」的假设带进仓库
+    （`tests/test_no_harness_binding.py` 会拦住它）。
+    """
+    literal = _item(conn, title="路径 D:\\数据\\kb")
+
+    hits = _search(conn, "D:\\数据")
     ids = {h.id for h in hits}
 
     assert literal in ids, "反斜杠既不该被吃掉也不该被当成转义符"

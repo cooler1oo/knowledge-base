@@ -11,7 +11,7 @@
 ## 0. 三十秒接上
 
 ```bash
-# 在项目根，不要加 cd 前缀（外部 Stop 门禁只认第一段是 python/pytest 的命令）
+# 在项目根，不要加 cd 前缀（外部命令行门禁只认第一段是 python/pytest 的命令）
 python -m tools.eng_checks --next-task     # 下一个该做什么
 python -m tools.eng_checks --all           # 交付前自检
 python -m pytest -q                        # 本地全量

@@ -182,7 +182,7 @@ def check_pushed() -> list[Problem]:
 # 报错信息长得像 TLS 问题（`missing close_notify` / `unexpected eof`），
 # 实际是请求根本没到代理，直连被墙。抓这个坑花的时间足够写十条检查。
 #
-# 端口是**动态**的（WorkBuddy 每次会话重新分配），所以这里不写死端口：
+# 端口是**动态**的（开发环境每次会话重新分配），所以这里不写死端口：
 # 只判「环境里有代理变量，但 git 读不到」这个矛盾，矛盾在就报警，
 # 并把实际端口原样带出来供直接使用。
 
@@ -335,11 +335,15 @@ def read_last_green(marker: Path) -> dict[str, object] | None:
 def check_last_green(marker: Path, current_tree: str) -> list[Problem]:
     """交付前必须有「当前这份内容跑过测试且全绿」的记录。
 
-    提示语里特意写成裸 `python -m pytest`：外部还有一层 Stop 门禁，它只认
-    **第一段是 python/pytest 的命令**。`cd x && python -m pytest` 会被它判成
-    「没跑验证」——尽管测试确实跑了、留痕也确实写了。本项目已连续被这条
-    判错 4 次，原因不在测试，在命令形式的包装。所以这里给的永远是能同时
-    满足两套机制的形式。
+    提示语里特意写成裸 `python -m pytest`：**外部还有一层命令行门禁，它只认
+    第一段是 `python`/`pytest` 的命令**。`cd x && python -m pytest` 会被判成
+    「没跑验证」——尽管测试确实跑了、留痕也确实写了。本项目已连续被这条判错 4 次，
+    原因不在测试，在命令形式的包装。
+
+    这里刻意不写「那个外层检查叫什么」：它是**部署环境**的一部分，不是本仓库的
+    性质。写进名字之后，换机器或把仓库交给别人时，读的人无法判断这是通用约束
+    还是某个工具的特例（`tests/test_no_harness_binding.py` 会拦住写回去的名字）。
+    结论（首段保持 `python`/`pytest`）照旧有效，且它同时满足两套机制。
     """
     data = read_last_green(marker)
     if not data:

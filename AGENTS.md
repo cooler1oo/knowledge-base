@@ -117,7 +117,7 @@ demo/            可交互原型
 其中「跑过测试」由 `tests/conftest.py` 在会话全绿时写入 `.pytest_cache/kb-last-green.json`（记内容哈希，不是 commit 号），
 `--all` 比对哈希：内容变过就要求重跑。**本地全量**：`python -m pytest -q` + `python -m tools.doc_checks --all`。
 
-**跑测试时不要给命令加 `cd` 前缀**。外部的 Stop 门禁只认「第一段是 `python`/`pytest`」的命令，
+**跑测试时不要给命令加 `cd` 前缀**。外部可能还有命令行门禁，它只认「第一段是 `python`/`pytest`」的命令，
 `cd 某目录 && python -m pytest` 会被判成「没跑验证」而反复拦下——尽管测试真跑了、留痕也写了。
 本项目因此连续被误判 4 次，每次都要重新排查。要么在项目根直接跑 `python -m pytest -q`，
 要么用 `python -m pytest --rootdir=<根> <根>/tests` 显式指定路径。
