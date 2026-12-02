@@ -445,7 +445,14 @@ def _kill_tree(proc: subprocess.Popen[bytes]) -> None:
     try:
         if _POSIX_GROUPS:
             # 两个符号由 `_POSIX_GROUPS` 保证存在（它判的就是它们）
-            os.killpg(os.getpgid(proc.pid), _SIGKILL)  # type: ignore[attr-defined]
+            #
+            # `unused-ignore` 这一项也是必须的，理由是**两个平台的 typeshed 不同**：
+            # Windows 里 `os.killpg` / `os.getpgid` 不存在，这个 ignore 是**用到**
+            # 的；Linux 里它们存在，同一行就变成「多余的 ignore」，mypy 以
+            # `unused-ignore` 报错。CI 跑 ubuntu、开发机是 Windows，只写
+            # `[attr-defined]` 的结果是**本机全绿、CI 永久红**——实测连续 8 次 CI
+            # 都卡在这一行，而它后面四步（架构/文档/测试/覆盖率）全部被跳过。
+            os.killpg(os.getpgid(proc.pid), _SIGKILL)  # type: ignore[attr-defined, unused-ignore]
         else:  # pragma: no cover - 只在非 POSIX 平台走到（用例会 monkeypatch 到）
             proc.kill()
     except (ProcessLookupError, OSError) as exc:
