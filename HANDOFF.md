@@ -25,6 +25,45 @@ python -m pytest -q                        # 本地全量
 曾经不存在。两处根因都已修：跨平台 `type: ignore`（`9d6ac12`、`ac6ee27`）
 与浅克隆下取不到基线提交（`49a8faf`）。
 
+### 0.0 main 受保护（2026-12-02 起）：改动必须走 PR
+
+直推 main 会被 GitHub 拒绝：
+
+```
+! [remote rejected] main -> main (protected branch hook declined)
+remote: error: GH006: Protected branch update failed for refs/heads/main.
+remote: - Changes must be made through a pull request.
+remote: - Required status check "full" is expected.
+```
+
+保护项：必过检查 `full`（strict，分支必须与 main 同步）、**管理员也受约束**、
+禁强推、禁删除、要求线性历史（不能 merge commit）、需要 PR（0 个批准即可）。
+
+日常改法：
+
+```bash
+git switch -c <类型>/<简述>          # 例如 fix/credential-gate
+# …改代码、跑验证…
+git add <明确路径> && git commit     # 本机钩子照旧（提交信息/粒度）
+git push -u origin <分支>
+gh pr create --fill                  # 或 --title/--body
+gh pr merge --squash --delete-branch # 等 CI 绿之后再合并
+git switch main && git pull --ff-only
+```
+
+**为什么值得多这两步**：2026-12-02 之前，CI 连续 9 次红着、代码照进 main，
+因为没有任何东西会拦。现在「本地绿但 CI 红」进不去。
+
+**万一被卡住**（比如要紧急回滚而 CI 本身挂了）：管理员可以临时关保护，
+用完立刻开回来——**这是应急口子，不是日常路径**：
+
+```bash
+gh api -X DELETE repos/cooler1oo/knowledge-base/branches/main/protection
+# …做完应急动作…
+gh api -X PUT repos/cooler1oo/knowledge-base/branches/main/protection \
+  --input <上面的保护 JSON>
+```
+
 ### 0.1 验证体系的三条新规矩（2026-12-02 起）
 
 | 规矩 | 怎么体现 | 为什么 |
