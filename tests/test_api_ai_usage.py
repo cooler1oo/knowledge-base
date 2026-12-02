@@ -84,7 +84,7 @@ def _client(
     pool: _Pool,
     *,
     logged_in: bool = True,
-    now: datetime | None = None,
+    now: datetime | None = NOW,
 ) -> TestClient:
     """只挂 usage 路由的迷你 app。
 
@@ -92,9 +92,16 @@ def _client(
     的中间件模拟 `app.py` 的 `SessionMiddleware`。用真实 `create_app` 会牵扯
     数据库、bcrypt 与登录页，把「字段对不对」这件事埋在一堆无关依赖里。
 
-    `now` 注入给 handler 用的时钟（默认 `datetime.now().astimezone()`）：
-    `D12` 要断言「进下月后 month 变成新月份」，靠真实时钟得等到 12 月 1 日
-    才跑得了那条用例。
+    ## `now` 的默认值是 `NOW`，不是真实时钟
+
+    本文件的假连接按 `ai_usage_2026-11` 这个**具体月份键**给数据，而 handler
+    按注入的时钟算同一个键。两者必须同源，否则整组用例会在**跨月那天集体
+    变红**：2026-12-01 实际发生过——11-30 全量 2657 passed，12-02 再跑有 5 条
+    红，因为 handler 用真实时钟去读 `ai_usage_2026-12`，而假连接只备了
+    `2026-11`，返回值全是 0，断言读到 `usedRatio == 0.0`。
+
+    这不是产品 bug，是用例写成了**日历炸弹**。默认注入固定时钟之后，本文件的
+    结论与「今天是几号」无关；需要跨月行为的用例（`D12`）自己传 `now=`。
     """
     from starlette.middleware.base import (
         BaseHTTPMiddleware,
