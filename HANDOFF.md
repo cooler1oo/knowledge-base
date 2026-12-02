@@ -4,20 +4,34 @@
 > 项目事实看 `AGENTS.md`，进度看 `任务总表-2026-11-28.csv`，设计看 `docs/tech/`。
 > **本文件会随项目推进过时。过时了就改，不要留旧话。**
 
-最后更新：2026-11-30 15:10
+最后更新：2026-12-02 16:10
 
 ---
 
 ## 0. 三十秒接上
 
 ```bash
-# 在项目根，不要加 cd 前缀（外部命令行门禁只认第一段是 python/pytest 的命令）
+# 在项目根，不要加 cd 前缀（有些编辑器/代理在停止前会检查「跑没跑验证」，
+# 它们只认命令行首段是 python / pytest 的命令）
 python -m tools.eng_checks --next-task     # 下一个该做什么
 python -m tools.eng_checks --all           # 交付前自检
 python -m pytest -q                        # 本地全量
 ```
 
 进度：**137 行任务，64 done / 73 todo；P0 完成 28/42。**
+
+**CI 现在是真的绿的**（2026-12-02 首次）。在那之前连续 9 次都停在 mypy 一步，
+它后面四步（架构 / 文档 / 全部测试 / 覆盖率）全被跳过——「CI 绿」这个信号
+曾经不存在。两处根因都已修：跨平台 `type: ignore`（`9d6ac12`、`ac6ee27`）
+与浅克隆下取不到基线提交（`49a8faf`）。
+
+### 0.1 验证体系的三条新规矩（2026-12-02 起）
+
+| 规矩 | 怎么体现 | 为什么 |
+|---|---|---|
+| **一次全量才算数** | `tests/conftest.py` 只在「无 `-m`/`-k`/`--deselect`/`--collect-only` 且收集数 ≥ 下界」时写留痕 | 以前 `pytest -m pg`、`--collect-only` 都能改写凭证，「我验过了」可以被一条什么都没跑的命令伪造 |
+| **凭证记的是九个数** | `collected / passed / skipped / failed / deselected / pgPassed / pgSkipped` 等 | 跑 1 条与跑 2768 条写出来的文件必须能区分 |
+| **慢检查只在 CI 跑** | `test_reuse_remote_slow.py` 需要 `GITHUB_TOKEN`，本机没设就 skip | 它一上线就抓到两处星数虚报（olefile 490→277、python-magic 3600→2925），已在 `08874a7` 修正 |
 
 ---
 
@@ -140,6 +154,9 @@ ssh ... '/opt/kb-venv/bin/python -m kb.store.migrate --check'  # 再跑一次必
 | 任务表判据 | `tools/eng_checks/task_table.py` | 「活干了没记账」和「记账与代码事实不符」两条 |
 | 复审白名单 | `tools/doc_checks/reuse.py` | 别把真实许可改写成假的来骗过检查 |
 | 测试留痕 | `tests/conftest.py` → `.pytest_cache/kb-last-green.json` | `--all` 比对内容哈希，内容变了就要重跑 |
+| **基线快照**（2026-12-02） | `tests/baseline/pages_a367d07.py.txt` | 「改动前长什么样」不能靠 `git show HEAD`——提交之后 HEAD 就等于自己。快照是冻结的、随仓库走，`git archive` 出来的无 `.git` 目录里也能用。改它要同时改 sha256 常量，否则三条守卫会红 |
+| **全量凭证的判据**（2026-12-02） | `tests/conftest.py` 的七条谓词 | 不要为了「让某次子集运行也写凭证」放宽它。`--collect-only` 一条用例都不跑却能让 pytest 退出 0，这是历史上最彻底的一条伪造路线 |
+| **快照的排序位**（2026-11-30） | `attachments.SNAPSHOT_SORT_ORDER = 32767` | 快照行写在媒体阶段之前、`id` 比封面小；`sort_order` 若是 0，详情清单会把快照排到封面**前面**。真库上红过一次 |
 | 上传传输形态 | `kb/api/upload.py`（原始 body + `?filename`） | 改回 multipart 要先解决 `python-multipart` 未装未声明（见 §3 环境坑），并重做 413 的判据（框架会把超限变成 400 + 英文文案） |
 | 上传的写入顺序 | `kb/store/uploads.py`：`nextval` 预留 id → 写盘 → 一条语句写三表 | 顺序反了就会留下「用户看得见的空卡片」。设计 §3.5.1 有四条路线对照，别用 `soft_delete` + `purge` 兜底 |
 | **上传按字节判族** | `kb/media/filetype.head_family` | 改成按 `Content-Type` 或前端 `accept` 判族，拖拽入口下必然误判（accept 对 drop 不生效），用户会看到「我的 PDF 格式不支持」这句错话 |
