@@ -226,11 +226,94 @@ def test_matching_marker_passes(tmp_path):
     assert git_rules.check_last_green(marker, "same-tree") == []
 
 
-def test_corrupt_marker_is_treated_as_missing(tmp_path):
+# ── 凭证的「五态」：一值多态是本轮修掉的根因 ─────────────────
+#
+# 旧用例叫 `test_corrupt_marker_is_treated_as_missing`，断言的是「损坏等同缺失」。
+# 那正是报告 §三 说的「缺陷被写成规格」：`read_last_green` 把「文件不存在 /
+# JSON 损坏 / 不是对象 / 空对象 / 可读」五种状态压成三种返回值，
+# `pg_coverage_note` 再用 `or {}` 压一次，于是**四种完全不同的状态输出同一句话**
+# ——一个连文件都没生成的人，被告知「你有一份旧版文件」。
+#
+# 本文件头写着「这些用例是规则的规格说明——改规则先改这里」，所以规格要跟着改：
+# 五态各一条，`check_last_green` 与 `pg_coverage_note` 两边都断言。留着那条
+# 「损坏等同缺失」的绿用例，会挡住整个修复。
+
+
+def test_五态_缺失_拦交付且说没跑过(tmp_path):
+    """missing：留痕文件不存在。语义是「没跑过」，不是「旧版」。"""
+    marker = tmp_path / "marker.json"
+    assert [p.rule for p in git_rules.check_last_green(marker, "abc")] == ["没跑过测试"]
+    assert "没有留痕文件" in git_rules.pg_coverage_note(marker)
+
+
+def test_五态_损坏_拦交付且说文件坏了(tmp_path):
+    """corrupt：JSON 读不出来。**不再等同于「缺失」**——两句话不一样。"""
     marker = tmp_path / "marker.json"
     marker.write_text("{不是 json", encoding="utf-8")
-    problems = git_rules.check_last_green(marker, "abc")
-    assert [p.rule for p in problems] == ["没跑过测试"]
+    assert [p.rule for p in git_rules.check_last_green(marker, "abc")] == ["没跑过测试"]
+    note = git_rules.pg_coverage_note(marker)
+    assert "损坏" in note
+    assert "旧版" not in note, "损坏不等于「旧版写的」，这句是旧实现的说反话"
+
+
+def test_五态_不是对象_拦交付且说不是对象(tmp_path):
+    """notdict：JSON 是数组或标量（手写产物、别的工具写的）。"""
+    marker = tmp_path / "marker.json"
+    marker.write_text("[]", encoding="utf-8")
+    assert [p.rule for p in git_rules.check_last_green(marker, "abc")] == ["没跑过测试"]
+    assert "不是对象" in git_rules.pg_coverage_note(marker)
+
+
+def test_五态_空对象_拦交付且说空对象(tmp_path):
+    """empty：`{}`。可读但没有任何字段——旧实现把它与「文件不存在」混成一态。"""
+    marker = tmp_path / "marker.json"
+    marker.write_text("{}", encoding="utf-8")
+    assert [p.rule for p in git_rules.check_last_green(marker, "abc")] == ["没跑过测试"]
+    assert "空对象" in git_rules.pg_coverage_note(marker)
+
+
+def test_五态_可读_放行且说真库跑过(tmp_path):
+    """readable：正常凭证。哈希对得上就放行，且文案必须说「在真库上跑过」。
+
+    最后一句是 F-07 的正面判据：真库全绿时**不许**再输出「本次没有 pg 用例」。
+    """
+    marker = tmp_path / "marker.json"
+    git_rules.write_last_green(
+        marker,
+        "same-tree",
+        datetime.now(timezone.utc),
+        counts={"collected": 2954, "passed": 2656, "skipped": 298, "failed": 0},
+        pg={"passed": 297, "skipped": 0},
+    )
+    assert git_rules.check_last_green(marker, "same-tree") == []
+    note = git_rules.pg_coverage_note(marker)
+    assert "在真库上跑过" in note
+    assert "本次没有 pg 用例" not in note
+
+
+def test_六种输入给出六句互不相同的话(tmp_path):
+    """六态六句：`missing / corrupt / notdict / empty / 全跳过 / 全通过`。
+
+    旧实现对前四种输出同一句话，所以这条在旧实现上必红（改之前实测过）。
+    """
+    bodies = {
+        "missing": None,
+        "corrupt": "{bad",
+        "notdict": "[]",
+        "empty": "{}",
+        "skipped": '{"pgPassed": 0, "pgSkipped": 297}',
+        "passed": '{"pgPassed": 297, "pgSkipped": 0}',
+    }
+    notes: dict[str, str] = {}
+    for name, body in bodies.items():
+        marker = tmp_path / f"{name}.json"
+        if body is not None:
+            marker.write_text(body, encoding="utf-8")
+        notes[name] = git_rules.pg_coverage_note(marker)
+
+    assert len(set(notes.values())) == 6, f"有状态共用了同一句话：{notes}"
+    assert "297 条在真库上跑过" in notes["passed"]
+    assert "全部跳过" in notes["skipped"]
 
 
 # ── git 走不走代理：环境有代理但 git 读不到，必须拦 ───────────

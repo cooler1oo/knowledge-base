@@ -265,31 +265,71 @@ def write_last_green(
     marker: Path,
     tree: str,
     at: datetime,
-    pg_seen: dict[str, int] | None = None,
+    *,
+    counts: dict[str, int] | None = None,
+    pg: dict[str, int] | None = None,
 ) -> None:
-    """写留痕。`pg_seen` 记这次会话里 `@pytest.mark.pg` 跑过/跳过各多少条。
+    """写留痕。`counts` 记这次会话跑了多少（全量/子集由此可区分），`pg` 记真库覆盖。
 
-    为什么要记：pg 用例在本机全部 skip，而「唯一索引冲突」「旧值残留」这类
-    缺陷只存在于真实 SQL 语义里。两种绿灯（含 pg / 全跳过 pg）价值不同，
-    不区分就等于看不出「真库验过没」。
+    ## 为什么必须记条数（F-04）
+
+    旧版只写 `{tree, at, pgPassed, pgSkipped}`，于是 `pytest -k 一条` 跑 1 条与跑
+    2,657 条写出的文件**无法区分**。「这份内容跑过测试」这句话因此可以被一条用例
+    伪造。加上 `collected / passed / skipped / failed / deselected` 之后，读的人
+    一眼能看出「这份绿灯是几条用例换来的」。
+
+    ## 为什么 pg 覆盖要单独记
+
+    真库用例在本机（无 Postgres）全部 skip，而「唯一索引冲突」「旧值残留」这类
+    缺陷只存在于真实 SQL 语义里。两种绿灯（含 pg / 全跳过 pg）价值不同，不区分
+    就等于看不出「真库验过没」。
+
+    写失败不应该让测试红：见 `conftest.pytest_sessionfinish` 的 try/except。
     """
     marker.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, object] = {"tree": tree, "at": at.isoformat()}
-    if pg_seen is not None:
-        payload["pgPassed"] = pg_seen.get("passed", 0)
-        payload["pgSkipped"] = pg_seen.get("skipped", 0)
+    for key in ("collected", "passed", "skipped", "failed", "deselected"):
+        if counts is not None and key in counts:
+            payload[key] = int(counts[key])
+    if pg is not None:
+        payload["pgPassed"] = int(pg.get("passed", 0))
+        payload["pgSkipped"] = int(pg.get("skipped", 0))
     marker.write_text(
         json.dumps(payload, ensure_ascii=False),
         encoding="utf-8",
     )
 
 
-def read_last_green(marker: Path) -> dict[str, str] | None:
+def _read(marker: Path) -> tuple[dict[str, object] | None, str]:
+    """凭证的**唯一判定点**。`read_last_green` 与 `pg_coverage_note` 都只调它。
+
+    旧实现把五种状态（不存在 / JSON 损坏 / 不是对象 / 空对象 / 可读）压成
+    `None` / `{}` / `dict` 三种返回值，于是四种完全不同的状态在
+    `pg_coverage_note` 里输出同一句话「pg 覆盖未知（这条留痕是旧版写的，重跑一次
+    即可记录）」——**一个连文件都没生成的人，被告知「你有一份旧版文件」**。
+
+    返回 `(数据, 原因码)`：原因码是 `missing` / `corrupt` / `notdict` / `empty` /
+    `readable`，调用方按码分支，不再靠「值是 None 还是空 dict」猜。
+    """
     try:
-        data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+        raw = marker.read_text(encoding="utf-8")
+    except OSError:
+        return None, "missing"
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, "corrupt"
+    if not isinstance(data, dict):
+        return None, "notdict"
+    if not data:
+        return None, "empty"
+    return data, "readable"
+
+
+def read_last_green(marker: Path) -> dict[str, object] | None:
+    """读凭证。**只给「能用 / 不能用」两态**——需要区分为什么不能用时用 `_read`。"""
+    data, _reason = _read(marker)
+    return data
 
 
 def check_last_green(marker: Path, current_tree: str) -> list[Problem]:
@@ -330,20 +370,47 @@ def pg_coverage_note(marker: Path) -> str:
 
     2026-11-28 的教训：本机 1021 passed 全绿时，`mediaTruncated` 残留键的
     bug 一直藏在 skip 后面，到平板真库才炸出来。
+
+    ## 六种状态六句话（报告 §三）
+
+    `pgPassed` 恒 0 时旧实现落到「本次没有 pg 用例」——**真库全绿也这么说**，
+    这是本文件最会「说反话」的一处。根因是一值多态：`passed` 从不被统计，
+    而 `read_last_green(...) or {}` 又把「文件不存在」和「空对象」压成同一个空
+    字典。现在 `_read` 给出原因码、`_pg_stats` 真的统计通过数，两个根因一起
+    消掉，六种输入给出六句互不相同的话。
     """
-    data = read_last_green(marker) or {}
+    data, reason = _read(marker)
+    if reason == "missing":
+        return (
+            "pg 覆盖未知（没有留痕文件）：这份内容没跑过全量测试，先跑 python -m pytest"
+        )
+    if reason == "corrupt":
+        return "pg 覆盖未知（留痕文件损坏，JSON 读不出来）：重跑一次 python -m pytest 覆盖它"
+    if reason == "notdict":
+        return "pg 覆盖未知（留痕不是对象，像手工产物或旧版写的）：重跑一次 python -m pytest"
+    if reason == "empty":
+        return "pg 覆盖未知（留痕是空对象，没有任何字段）：重跑一次 python -m pytest"
+    # 到这里 reason == "readable"，data 一定不是 None（`_read` 的契约）
+    assert data is not None  # noqa: S101 - 给 mypy 的收口，不可达
     passed = data.get("pgPassed")
     skipped = data.get("pgSkipped")
     if passed is None and skipped is None:
-        return "pg 覆盖未知（这条留痕是旧版写的，重跑一次即可记录）"
-    passed_n = int(passed or 0)
-    skipped_n = int(skipped or 0)
-    if skipped_n and not passed_n:
+        return "pg 覆盖未知（这份留痕是旧版写的，没有 pgPassed/pgSkipped）：重跑一次即可记录"
+    # 只认 int：手写或旧版凭证里可能是字符串，`int("297")` 会过、`int("坏")` 会抛，
+    # 而这条函数只作提示、不该因为一个坏字段让 --all 崩掉。
+    passed_n = passed if isinstance(passed, int) else 0
+    skipped_n = skipped if isinstance(skipped, int) else 0
+    if passed_n and skipped_n:
+        return f"pg 用例 {passed_n} 条在真库上跑过，{skipped_n} 条跳过"
+    if passed_n:
+        return f"pg 用例 {passed_n} 条在真库上跑过，没有跳过的"
+    if skipped_n:
         return (
             f"pg 用例 {skipped_n} 条**全部跳过**（本机无 Postgres）："
             "唯一索引冲突 / 旧值残留这类缺陷这次没查。"
             "要验请到平板真库跑，见 HANDOFF「平板真库怎么跑测试」"
         )
-    if passed_n:
-        return f"pg 用例 {passed_n} 条在真库上跑过，{skipped_n} 条跳过"
-    return "本次没有 pg 用例"
+    return (
+        "本次没有 pg 用例：收集期没扫到触达 pg_cfg 的用例——"
+        "若你跑的是子集，这条留痕本来也不该被当成全量"
+    )
