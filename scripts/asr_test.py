@@ -44,7 +44,12 @@ def extract_audio() -> tuple[int, float]:
     for frame in container.decode(stream):
         # container 已按 audio stream 打开，迭代出的就是 AudioFrame；
         # PyAV 的 decode() 签名是三者联合，只能在这里收口。
-        for out in resampler.resample(frame):  # type: ignore[arg-type]
+        #
+        # `unused-ignore` 是必须的：CI 的 `.[dev]` 不带 PyAV，`import av` 走
+        # `ignore_missing_imports` 变成 Any，这行在 Linux 上就不触发 arg-type；
+        # 开发机装了 PyAV，同一行又需要它。只写 `[arg-type]` 的结果是
+        # 「本机绿、CI 红」——2026-12-02 实测就是这么红的。
+        for out in resampler.resample(frame):  # type: ignore[arg-type, unused-ignore]
             chunks.append(out.to_ndarray().reshape(-1))
     # 冲刷重采样器
     for out in resampler.resample(None):

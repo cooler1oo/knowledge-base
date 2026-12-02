@@ -243,7 +243,10 @@ _timings: list[float] = []
 
 
 def run_case(label: str, query: str, **kwargs: object) -> dict[str, object]:
-    res = search(query, **kwargs)  # type: ignore[arg-type]
+    # `unused-ignore` 是必须的：`search` 来自 Meilisearch 客户端，CI 的
+    # `.[dev]` 里它是 Any（`ignore_missing_imports`），本机装了完整依赖时
+    # 才真的触发 arg-type。只写 `[arg-type]` 会让 CI 判「多余 ignore」而红。
+    res = search(query, **kwargs)  # type: ignore[arg-type, unused-ignore]
     ms = res.get("processingTimeMs")
     if isinstance(ms, (int, float)):
         _timings.append(float(ms))
