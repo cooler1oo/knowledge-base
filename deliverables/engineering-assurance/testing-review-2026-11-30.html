@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>测试工程审查报告 · 知识库（kb）· 2026-11-30</title>
+<style>
+:root{--bg:#0f1115;--panel:#161a21;--panel2:#1c2129;--line:#2a303a;--fg:#e6e9ef;--fg2:#a8b0bd;--fg3:#7c8798;--p0:#ff5c5c;--p1:#ffab3d;--p2:#4ea1ff;--ok:#3ddc97;--mono:"Cascadia Mono",Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.78 -apple-system,"Segoe UI","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+.wrap{max-width:1120px;margin:0 auto;padding:40px 26px 80px}
+h1{font-size:25px;line-height:1.4;margin:0 0 18px;font-weight:650;letter-spacing:-.01em;border-bottom:1px solid var(--line);padding-bottom:16px}
+h2{font-size:19px;margin:46px 0 14px;padding-bottom:9px;border-bottom:1px solid var(--line);font-weight:650}
+h3{font-size:15.5px;margin:28px 0 9px;color:#cdd4e0;font-weight:640}
+p{margin:9px 0}
+p.li{margin:4px 0 4px 14px;text-indent:-14px}
+code{font-family:var(--mono);font-size:.88em;background:#242a34;color:#ffd28a;padding:1px 5px;border-radius:4px;word-break:break-word}
+pre{font-family:var(--mono);font-size:12.5px;line-height:1.62;background:#12161c;border:1px solid var(--line);border-left:3px solid #3b4350;border-radius:6px;padding:12px 14px;overflow-x:auto;margin:12px 0;color:#c9d1d9}
+pre code{background:none;color:inherit;padding:0}
+hr{border:none;border-top:1px solid var(--line);margin:34px 0}
+blockquote{margin:14px 0;padding:11px 16px;border-left:3px solid #3b4350;background:var(--panel);color:var(--fg2);border-radius:0 6px 6px 0;font-size:14px}
+strong{color:#fff;font-weight:640}
+.tblwrap{overflow-x:auto;border:1px solid var(--line);border-radius:8px;margin:14px 0}
+table{border-collapse:collapse;width:100%;font-size:13px;min-width:560px}
+th,td{padding:9px 11px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+th{background:var(--panel2);color:#cdd4e0;font-weight:640;white-space:nowrap}
+tbody tr:last-child td{border-bottom:none}
+tbody tr:hover{background:#1a1f27}
+td code{font-size:12px}
+th:first-child,td:first-child{white-space:nowrap}
+@media print{:root{--bg:#fff;--panel:#fff;--panel2:#f4f5f7;--line:#ccd0d6;--fg:#111;--fg2:#333;--fg3:#666}
+body{font-size:10.5pt;background:#fff;color:#111}.wrap{max-width:none;padding:0}
+h2{break-after:avoid}.tblwrap{overflow:visible;break-inside:avoid}
+table{min-width:0;font-size:9pt}th{background:#eee;color:#111}
+code{background:#f2f2f2;color:#a03}pre{background:#f7f7f7;border:1px solid #ccc;color:#111}
+strong{color:#000}}
+@media (max-width:700px){.wrap{padding:24px 16px 60px}h1{font-size:21px}}
+
+h4.h4{font-size:14px;color:#a8b0bd;font-weight:640;margin:22px 0 8px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>测试工程审查报告 —— 个人知识库（kb）</h1>
+<p><strong>日期</strong>：2026-11-30</p>
+<p><strong>工作流</strong>：工程保障团队 · 测试工程专项审查（工作流 1 的扩展：不只审代码，审「验证体系」本身）</p>
+<p><strong>参与成员</strong>：Tessa（测试结构）/ Cody（测试有效性 + 强规范审计）/ Rex（指标与退化）/ Archi（执行入口 + 通用框架）</p>
+<p><strong>基准</strong>：<code>main</code> @ <code>1963aa6</code>（2026-11-30 14:45:26 +0800），工作区干净</p>
+<hr>
+<h2>📌 TL;DR</h2>
+<p class="li">•&nbsp;<strong>整体结论</strong>：测试<strong>本身</strong>扎实（2,657 条通过、异常路径密度不低、有对抗性用例），但<strong>验证体系的可信度是坏的</strong>。产品代码大概率没问题；问题是「你怎么知道它没问题」这件事已经失效。</p>
+<p class="li">•&nbsp;<strong>严重度分布</strong>：🔴 P0 <strong>8 项</strong> / 🟠 P1 8 项 / 🟡 P2 8 项</p>
+<p class="li">•&nbsp;<strong>阻塞 / 非阻塞</strong>：<strong>阻塞</strong>。CI 的测试步骤已连续 8 次未执行；真库验证从未整体跑过；「我验过了」这句话可被一条命令伪造。</p>
+<p class="li">•&nbsp;<strong>一句话</strong>：不是「代码混沌」，是「<strong>失明</strong>」。而失明的过程没有任何一步报错。</p>
+<hr>
+<h2>🎯 核心结论卡片</h2>
+<div class="tblwrap"><table><thead><tr><th>项目</th><th>内容</th></tr></thead><tbody><tr><td>整体评级</td><td>🔴 不通过（验证体系层面）</td></tr><tr><td>阻塞项数量</td><td>8</td></tr><tr><td>关键行动项</td><td>3 条（见行动清单）</td></tr><tr><td>建议下一步</td><td>先修 CI 让它能说话，再修凭证让它不说谎，最后才谈覆盖率与棘轮</td></tr></tbody></table></div>
+<hr>
+<h2>一、直接回答「现在有多严重」</h2>
+<p>用三层来分，因为混在一起说会失真：</p>
+<div class="tblwrap"><table><thead><tr><th>层</th><th>状态</th><th>依据</th></tr></thead><tbody><tr><td><strong>产品代码</strong></td><td>🟢 <strong>大概率是好的</strong></td><td>本地全量 <code>pytest -q</code> = 2,657 passed（<code>.pytest-run.log</code>，2026-11-30 14:45）</td></tr><tr><td><strong>测试代码</strong></td><td>🟡 <strong>有 3 处陈旧</strong>，且藏在不会被执行的子集里</td><td><code>test_store_pg.py:64/87/97/100</code> 断言 4 个迁移、12 张表；实际 6 个迁移、13 张表</td></tr><tr><td><strong>验证可信度</strong></td><td>🔴 <strong>失效</strong></td><td>CI 测试步骤 8 次 skipped；297 条真库用例本机全 skip；凭证可被 <code>-m pg</code> 覆盖</td></tr></tbody></table></div>
+<p><strong>一个具体例子说明「失明」是什么意思</strong>：</p>
+<p><code>任务总表-2026-11-28.csv</code> 第 60 行，同一次真机验收记录里，相隔不到 100 字写着两句话：</p>
+<pre><code>平板真机（2026-11-29）：--check 报 schema_version=6 / pending=0 / tables=13/13
+…
+pytest -m pg  220 passed / 0 failed</code></pre>
+<p>而 <code>test_store_pg.py</code> 当时（且至今）断言 <code>{&quot;schema_version&quot;: 4, ..., &quot;tables&quot;: 12}</code>。</p>
+<p><strong>同一份记录，一边写「13 张表」，一边写「真库全绿」，谁也没对上。</strong> 此后连续 5 轮真库验证全报 0 failed（220→231→255→255→270，passed 数在涨说明确实在连库），每一轮都不含那 3 条。</p>
+<p><strong>所以准确的表述不是「代码坏了」，而是「验证在做，但验证的结论和验证的数据从来没被对照过」。</strong></p>
+<hr>
+<h2>二、8 个 P0</h2>
+<div class="tblwrap"><table><thead><tr><th>#</th><th>问题</th><th>关键证据</th><th>后果</th></tr></thead><tbody><tr><td>F-01</td><td><strong>CI 测试步骤连续 8 次未执行</strong></td><td><code>gh run list</code> 最近 8 次全 failure；步骤级：类型检查 failure → 全部测试 <strong>skipped</strong></td><td>覆盖率红线与全部回归检查停摆约两天</td></tr><tr><td>F-02</td><td><strong>CI 浅克隆导致基线用例必红</strong></td><td><code>main-full.yml:14</code> 无 <code>fetch-depth</code> → <code>git show a367d07</code> rc=128 → <code>pytest.fail</code>。实测浅克隆 <code>3 failed, 112 passed</code></td><td>即使修好 F-01，测试步骤仍会红</td></tr><tr><td>F-03</td><td><strong>过滤运行会覆盖全量凭证</strong></td><td>实测三条路线：<code>pytest -m pg</code>、<code>pytest tests --deselect=…</code>、<strong><code>pytest tests --collect-only</code></strong> 都会改写 <code>kb-last-green.json</code></td><td>「这份内容跑过测试」可被伪造</td></tr><tr><td>F-04</td><td><strong>凭证只记哈希，不记「跑了多少」</strong></td><td><code>{tree, at, pgPassed, pgSkipped}</code> 四键；<code>pytest -k &#x27;one_test&#x27;</code> 跑 1 条与跑 2657 条写出的文件无法区分</td><td>单条通过可冒充全量</td></tr><tr><td>F-05</td><td><strong>3 条迁移断言陈旧，且被 <code>-m pg</code> 隐藏</strong></td><td>实测 <code>-m pg</code> 选 270 条，全量 297 条，差 28 = 两个未打标记文件全部内容</td><td>「真库 270 passed」不含它们</td></tr><tr><td>F-06</td><td><strong>非 <code>.py</code> 改动选不出任何测试</strong></td><td>实测：改 <code>.sql</code>/<code>layer_rules.toml</code>/<code>deploy/*.conf</code> → 全部 0 个测试且退出码 0</td><td>迁移改动零测试，PR 绿灯无意义</td></tr><tr><td>F-07</td><td><strong><code>-m &quot;not slow&quot;</code> 覆盖了 <code>addopts</code> 的 external 排除</strong></td><td>实测：不加 <code>-m</code> 是 <code>3 deselected</code>；加 <code>-m &quot;not slow&quot;</code> 变成 <code>3 collected</code></td><td>PR 会去连真实外网，失败与代码无关</td></tr><tr><td>F-08</td><td><strong>分支未保护 + 几乎不用 PR</strong></td><td><code>gh api .../protection</code> → 404；仓库仅 1 个已关闭 PR</td><td>所有 CI 结论都只是提示，无强制力</td></tr></tbody></table></div>
+<h3>P0 中最容易被忽略的一条：F-05 的成因</h3>
+<p><code>test_store_pg.py</code> 是<strong>唯一一个「依赖真库却零 <code>pg</code> 标记」的文件</strong>（还有一个 <code>test_items_pg.py</code>），共 28 条。</p>
+<p><code>-m pg</code> 是设计文档记载的验收命令，它选不到这两个文件。</p>
+<p><strong>所以修 F-05 必须先修标记</strong>（补 <code>pytestmark = pytest.mark.pg</code>），否则改了断言也不会被执行。</p>
+<p><strong>但「补标记」的判据不能按文件名，否则会误报 13 条。</strong> 实测逐文件对照：</p>
+<div class="tblwrap"><table><thead><tr><th>文件</th><th>真库依赖（<code>pg_cfg</code>/<code>fresh_db</code> 出现次数）</th><th><code>pg</code> 标记</th><th>结论</th></tr></thead><tbody><tr><td><code>test_store_pg.py</code></td><td>19</td><td><strong>0</strong></td><td>✅ 确实全漏标（18 条用例）</td></tr><tr><td><code>test_items_pg.py</code></td><td>8</td><td><strong>0</strong></td><td>✅ 确实全漏标（10 条用例）</td></tr><tr><td><code>test_tags_store_pg.py</code></td><td><strong>2</strong></td><td>7</td><td>❌ 文件名含 <code>_pg</code>，但 19 条用例里 12 条是<strong>纯静态断言</strong>（查源码字符串，如「<code>kb/store/tags.py</code> 里不许出现 <code>insert into tags</code>」），本机实跑 <code>passed</code>，<strong>不该打 pg 标记</strong></td></tr></tbody></table></div>
+<p><strong>所以机器判据必须是「这个用例的 fixture 闭包是否触达 <code>pg_cfg</code>」，不是「文件名是否含 <code>_pg</code>」。</strong></p>
+<p>按文件名判会误报那 12 条，误报率过高会让这条守护被加进 ignore 然后作废——</p>
+<p>这正是 <code>reuse.py</code> 注释里警告过的同一类错误（误报比漏报更糟，因为它会逼人绕过检查）。</p>
+<hr>
+<h2>三、核心诊断：症状被当成规格写进了测试</h2>
+<p>F-03~F-05 不是三个独立 bug，有一条共同脉络：<strong>系统用一个统一的坏状态吸收了多个不同的坏状态，然后测试把这个统一状态断言成了正确行为。</strong></p>
+<p>实测五种凭证状态（<code>read_last_green</code> + <code>pg_coverage_note</code>）：</p>
+<div class="tblwrap"><table><thead><tr><th>凭证内容</th><th><code>read_last_green</code> 返回</th><th><code>pg_coverage_note</code> 输出</th></tr></thead><tbody><tr><td>不存在</td><td><code>None</code></td><td>「pg 覆盖未知（旧版写的）」</td></tr><tr><td>JSON 损坏 <code>{bad</code></td><td><code>None</code></td><td>「pg 覆盖未知（旧版写的）」</td></tr><tr><td>空对象 <code>{}</code></td><td><code>{}</code></td><td>「pg 覆盖未知（旧版写的）」</td></tr><tr><td>数组 <code>[]</code></td><td><code>None</code></td><td>「pg 覆盖未知（旧版写的）」</td></tr><tr><td>正常</td><td>dict</td><td>「pg 用例 297 条全部跳过」</td></tr></tbody></table></div>
+<p><strong>四种完全不同的状态，输出同一句话。</strong> 一个连文件都没生成的人，被告知「你有一份旧版文件」。</p>
+<p>更关键的是：<code>test_eng_checks.py:229</code> 的 <code>test_corrupt_marker_is_treated_as_missing</code> <strong>把这个简化断言成了规格</strong>，而该文件头 <code>:3</code> 明写「这些用例是『规则的规格说明』——改规则先改这里」。</p>
+<p><strong>所以修的时候会遇到一条绿测试告诉你「这是规格，别改」。</strong></p>
+<h3>修复方向：一个判据、多个出口</h3>
+<p>不要「新增一个函数 + 保留两套判断」——那样 <code>{}</code> 会被两个函数判出相反结论，矛盾原地复现。</p>
+<p>正确形态（已写原型实测，五态全部自洽，<code>mypy --strict</code> 通过，原签名零改动）：</p>
+<pre><code>def _read(marker: Path) -&gt; tuple[dict[str, object] | None, str]:
+    &quot;&quot;&quot;唯一的判定点。下面两个公开函数都只调它，不各自判断。&quot;&quot;&quot;
+    try:
+        raw = marker.read_text(encoding=&quot;utf-8&quot;)
+    except OSError:
+        return None, &quot;missing&quot;
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return None, &quot;corrupt&quot;
+    if not isinstance(data, dict):
+        return None, &quot;notdict&quot;
+    if not data:
+        return None, &quot;empty&quot;
+    return data, &quot;readable&quot;</code></pre>
+<h3>最彻底的一条伪造路线：<code>--collect-only</code> 也能写凭证</h3>
+<p>上述三条伪造路线里，<strong>第三条最严重</strong>，因为它连一条用例都不需要执行：</p>
+<pre><code>$ cp 原始凭证; at = 2026-11-30T13:38:13
+$ python -m pytest tests --collect-only -q     # 只收集，不执行任何用例
+   exit=0
+$ at = 2026-11-30T13:47:53                      ← 凭证被改写</code></pre>
+<p><code>--collect-only</code> 的语义是「列出将要跑什么」，<strong>一条用例都没跑</strong>。但它让 pytest 正常退出（<code>exitstatus == 0</code>），</p>
+<p>而 <code>conftest.py:57</code> 只检查退出码、<code>conftest.py:61-67</code> 只检查位置参数——</p>
+<p>收集阶段的 <code>positional == {&quot;tests&quot;}</code> 完全成立，于是它写出了一份「验过了」。</p>
+<p><strong>这意味着凭证可以被「什么都没做」伪造。</strong> 它比子集运行更彻底：</p>
+<p>子集至少还跑了东西，<code>--collect-only</code> 一个字都没跑。</p>
+<h3>同一代码库里已有做对的样板</h3>
+<p><code>tools/eng_checks/arch.py:259</code>，原文注释：</p>
+<pre><code>if scanned == 0:
+    # 一个文件都没扫到就等于没检查。宁可红，也不许显示「通过」骗人。</code></pre>
+<p><strong>「扫了 0 个文件」和「扫了 200 个文件全部合规」被明确区分开。</strong></p>
+<p>这说明不是能力问题——原则在这个仓库已经被写下过一次，<strong>只是没贯彻到留痕和退出码上</strong>。</p>
+<hr>
+<h2>四、外部强规范规则审计（ruff / mypy / 钩子）</h2>
+<blockquote>说明：本节是「外部工具链」的审计。第 4 点问的<strong>自建规范工具</strong>（<code>reuse.py</code> / <code>eng_checks</code> / <code>doc_checks</code>）在第七章。</blockquote>
+<p>上一轮我对这一块覆盖偏薄，本轮补审。审计对象是<strong>外部装载的工具链</strong>（ruff / mypy / pre-commit / CI），</p>
+<p>而不是项目自建的规范工具——后者见第七章。</p>
+<h3>4.1 现行规则能拦住什么</h3>
+<p><code>pyproject.toml:130</code> → <code>select = [&quot;E4&quot;, &quot;E7&quot;, &quot;E9&quot;, &quot;F&quot;, &quot;I&quot;, &quot;T20&quot;, &quot;BLE001&quot;]</code></p>
+<div class="tblwrap"><table><thead><tr><th>规则族</th><th>实际拦什么</th><th>对本项目的价值</th></tr></thead><tbody><tr><td><code>E4/E7/E9</code></td><td>pycodestyle 子集（import 同行、语句多余分号、语法错误）</td><td>基础，但只覆盖很小一部分</td></tr><tr><td><code>F</code></td><td>未使用 import / 未定义名</td><td><strong>高</strong>——这一类是真实 bug 来源</td></tr><tr><td><code>I</code></td><td>import 排序</td><td>低（纯风格）</td></tr><tr><td><code>T20</code></td><td>禁 <code>print</code></td><td><strong>高</strong>（产品代码 print 会进 stdout 没人收）</td></tr><tr><td><code>BLE001</code></td><td>禁裸 <code>except</code></td><td><strong>高</strong>——项目里有大量 <code>except Exception</code>，这条强制它们至少写 <code>noqa</code></td></tr></tbody></table></div>
+<p><strong>结论：这一组是「防低级错误」，不是「防安全事故」。</strong></p>
+<h3>4.2 明显的规则空缺</h3>
+<div class="tblwrap"><table><thead><tr><th>规则族</th><th>对应风险</th><th>本项目有吗</th><th>判断</th></tr></thead><tbody><tr><td><code>S</code>（bandit）</td><td>硬编码密钥、<code>shell=True</code>、不安全临时文件</td><td><strong>有</strong>：<code>kb/backup/runner.py</code> 起 <code>pg_dump</code>/<code>restic</code> 子进程；<code>kb/extract/headless.py</code> 起 Chromium</td><td><strong>建议加</strong>——这是唯一能机器扫「命令注入/密钥硬编码」的规则族</td></tr><tr><td><code>B</code>（bugbear）</td><td>可变默认参数、<code>except</code> 后吞异常、循环内闭包</td><td>未知，需实测告警数</td><td><strong>建议加</strong>（先跑一遍看告警量）</td></tr><tr><td><code>RUF100</code></td><td>未使用 <code>noqa</code></td><td><strong>有</strong>：<code>conftest.py:35</code> <code># noqa: BLE001</code> 等</td><td><strong>建议加</strong>。若 <code>BLE001</code> 被移除，<code>noqa</code> 会变死注释且无人发现</td></tr><tr><td><code>PT</code>（pytest-style）</td><td>测试写法</td><td><code>tests/</code> 有 107 个文件</td><td>可选，收益在一致性而非正确性</td></tr><tr><td><code>SIM</code>/<code>UP</code></td><td>可简化/过时语法</td><td>—</td><td><strong>不建议</strong>：只增加噪音，不改行为</td></tr></tbody></table></div>
+<h3>4.2b 三条建议新增的规则（附可验证的理由）</h3>
+<div class="tblwrap"><table><thead><tr><th>规则族</th><th>为什么对本项目有价值</th><th>证据</th></tr></thead><tbody><tr><td><code>S</code>（flake8-bandit）</td><td>项目有 <code>subprocess</code> 起 <code>pg_dump</code>/<code>restic</code>/Chromium；有上传与路径拼接。这是唯二能机器扫「命令注入 / 硬编码凭据 / 不安全临时文件」的规则族</td><td><code>kb/backup/runner.py</code>、<code>kb/extract/headless.py</code></td></tr><tr><td><code>B</code>（flake8-bugbear）</td><td>抓「<code>except</code> 后吞异常 / 循环变量闭包 / 可变默认参数」。项目大量 <code>except Exception</code>（<code>BLE001</code> 只要求标 <code>noqa</code>，不检查吞掉后是否该 re-raise）</td><td><code>conftest.py:35</code>、<code>:82</code> 等</td></tr><tr><td><code>RUF100</code></td><td>抓「未使用的 <code>noqa</code>」。若将来把 <code>BLE001</code> 移出 <code>select</code>，现有 <code># noqa: BLE001</code> 会变成死注释且无人发现</td><td><code>conftest.py:35</code></td></tr></tbody></table></div>
+<p><strong>落地方式</strong>：先 <code>ruff check --select S,B,RUF100 --statistics</code> 看告警量，再决定阻断还是先加进 CI 提示。</p>
+<p>不要一次性加进 <code>select</code> —— 告警量未知时阻断会立刻让人习惯性忽略红灯，那与 F-08 是同一个坑。</p>
+<h3>4.3 类型检查的覆盖缺口（这是实质问题）</h3>
+<p><strong><code>mypy</code> 实际命令是 <code>mypy kb tools</code></strong>（三处配置一致：<code>.pre-commit-config.yaml:25</code>、<code>main-full.yml:24</code>、<code>pr-fast.yml:27</code>）。</p>
+<div class="tblwrap"><table><thead><tr><th>目录</th><th>在类型检查内？</th><th>风险</th></tr></thead><tbody><tr><td><code>kb/</code>（94 个 .py）</td><td>✅ 是</td><td>—</td></tr><tr><td><code>tools/</code>（9 个 .py）</td><td>✅ 是</td><td>—</td></tr><tr><td><strong><code>scripts/</code>（18 个 .py）</strong></td><td>❌ <strong>否</strong></td><td>运维脚本出错后果大（<code>verify_backup.py</code> 备份校验、<code>kb_alert.py</code> 告警、<code>related_tests.py</code> CI 选测器）</td></tr><tr><td><strong><code>tests/</code>（107 个 .py）</strong></td><td>❌ <strong>否</strong></td><td>可接受——测试代码严格类型化会拖慢编写，且测试失败本身会暴露</td></tr></tbody></table></div>
+<p><strong>另一个不一致</strong>：<code>mypy python_version = &quot;3.10&quot;</code>，而 CI 跑 3.12、本地跑 3.11+。</p>
+<p>这会让 mypy 按 3.10 的语法能力判断，可能漏掉 3.11+ 新语法的误用，也可能对 3.10 不支持的特性误报。</p>
+<h3>4.4 钩子的「真强制 vs 空转」</h3>
+<div class="tblwrap"><table><thead><tr><th>钩子</th><th>判定</th><th>依据</th></tr></thead><tbody><tr><td><code>ruff-check</code> / <code>ruff-format</code></td><td>✅ 真强制</td><td>拒绝提交</td></tr><tr><td><code>mypy</code></td><td>✅ 真强制，但范围窄</td><td><code>kb tools</code>，缺 <code>scripts</code></td></tr><tr><td><code>arch-boundaries</code></td><td>⚠️ <strong>部分触发</strong></td><td><code>files: ^kb/.*\.py$</code> → 改 <code>layer_rules.toml</code> 本身不触发</td></tr><tr><td><code>commit-size</code></td><td>✅ 真强制</td><td>文件数/行数上限</td></tr><tr><td><code>doc-checks</code></td><td>✅ 真强制</td><td>只查暂存 <code>docs/**.md</code></td></tr><tr><td><code>commit-message</code></td><td>⚠️ <strong>可被糊弄</strong></td><td>判据只是「字符串里有没有『验证』」，一句话就能过</td></tr><tr><td><code>ruff-format-docs</code></td><td>🔴 <strong>确认空转（已实测）</strong></td><td>见下方专项实测</td></tr><tr><td><code>prepush-clean</code></td><td>⚠️ <strong>有缺口</strong></td><td>只查「工作区干净」，<strong>不查「是否已推送」</strong></td></tr></tbody></table></div>
+<h4 class="h4">4.5 两处钩子的实测结论：一个是摆设，一个能被一句话骗过</h4>
+<p><strong>（1）<code>ruff-format-docs</code> 是空转的（已实测）</strong></p>
+<pre><code>$ ruff format --check --force-exclude &quot;docs/tech/2026-11-26-技术方案.md&quot;
+warning: No Python files found under the given path(s)      ← 什么都没检查
+$ ruff format --check &quot;docs/tech/2026-11-26-技术方案.md&quot;      # 去掉 --force-exclude
+1 file would be reformatted                                 ← 该文件确实有格式问题</code></pre>
+<p><strong>同一个文件，带 <code>--force-exclude</code> 就「没有文件可查」，去掉就「需要重排」。</strong></p>
+<p>因为 <code>pyproject.toml:126</code> 的 <code>extend-exclude = [&quot;docs/**&quot;, &quot;deliverables/**&quot;]</code> 把这个钩子唯一的目标目录全排除了。</p>
+<p>这个钩子<strong>每天在跑、每次都通过、从不检查任何东西</strong>。它比「没有这个钩子」更糟——</p>
+<p>因为它让人以为「文档里的代码块有格式检查」。</p>
+<p><strong>（2）<code>commit-message</code> 的「必须写验证」可被一句话糊弄（已实测，4/4 全部通过）</strong></p>
+<pre><code>输入                                   结果
+&quot;这次改动没有验证&quot;                      → 通过   ← 否定句也算
+&quot;验证
+验证&quot;                            → 通过   ← 只有两个字
+&quot;验证：&quot;                                ← 冒号后面空白
+                                        → 通过
+&quot;验证：python -m pytest -q → 2657 passed&quot; → 通过   ← 唯一该通过的</code></pre>
+<p>判据是「正文里是否出现『验证』二字」，于是<strong>「没有验证」这四个字就能满足它</strong>。</p>
+<p>这正好是 AGENTS.md §8 那条原则的反例：<strong>「规则没生效却照样显示通过，比没有检查更危险」</strong>。</p>
+<p><strong>建议</strong>：判据改为「『验证』后面必须跟至少一个命令或数字」，例如要求同时出现</p>
+<p><code>pytest|mypy|ruff|gh|手动</code> 之一 <strong>且</strong> 出现数字或箭头 <code>→</code>。否定句可用 <code>没有验证|未验证|无法验证</code> 直接拦截。</p>
+<p><strong><code>prepush-clean</code> 的缺口值得单说</strong>：<code>AGENTS.md</code> §7 写着「交付前不许有未推送的提交」，但钩子只查干净。</p>
+<p>2026-11-26 就发生过「50 个提交积压未推送」——<strong>同一个缺口，机制没有补上</strong>。</p>
+<hr>
+<h2>五、通用审查框架（用户第 3 点：这套系统要用于其他项目）</h2>
+<p>用户明确说这不是一次性项目专用，要给<strong>可迁移</strong>的框架。以下是抽象层的设计。</p>
+<h3>5.1 六条框架级原则</h3>
+<div class="tblwrap"><table><thead><tr><th>#</th><th>原则</th><th>反面案例（本项目）</th><th>怎么机器化</th></tr></thead><tbody><tr><td><strong>P-1</strong></td><td><strong>「通过」必须携带能区分「没验」的证据</strong></td><td>凭证只记哈希，不记条数</td><td>凭证必须含 <code>collected</code>/<code>passed</code>/<code>skipped</code></td></tr><tr><td><strong>P-2</strong></td><td><strong>凭证只许由全量运行产生，且不可被子集覆盖</strong></td><td><code>-m pg</code> 覆盖全量凭证</td><td>收紧写入判据 + 全量与子集分文件</td></tr><tr><td><strong>P-3</strong></td><td><strong>一个值不许承载多个状态</strong></td><td>五态压缩成一态</td><td>返回值带 reason 码；退出码分级</td></tr><tr><td><strong>P-4</strong></td><td><strong>测试不许把缺陷写成规格</strong></td><td>「corrupt 等同 missing」被断言成规格</td><td>规格类测试要显式标注「这是规格」，且改动时同步改测试</td></tr><tr><td><strong>P-5</strong></td><td><strong>环境差异必须在 CI 里显式覆盖，不靠运气</strong></td><td>mypy 平台差异导致 CI 红 8 次</td><td>矩阵构建；或用 <code># type: ignore[..., unused-ignore]</code> 显式声明</td></tr><tr><td><strong>P-6</strong></td><td><strong>规范的效力由「能不能不通过」决定</strong></td><td>配置齐全但分支未保护</td><td>分支保护 / required checks</td></tr></tbody></table></div>
+<h3>5.1b 补一条最容易被忽略的原则：检查器必须自检</h3>
+<p>前面 P-1~P-6 讲的是「被试对象」，这一条讲<strong>检查器自己</strong>：</p>
+<blockquote><strong>任何「判定是否通过」的代码，自身必须有元测试；扫到 0 个对象等于没检查。</strong></blockquote>
+<p>反面案例就在本项目：</p>
+<p class="li">•&nbsp;<code>pytest_sessionfinish</code> / <code>_pg_stats</code> / <code>pg_coverage_note</code> —— <strong>零元测试</strong>（实测 <code>grep</code> 零命中）</p>
+<p class="li">•&nbsp;<code>git_rules.py</code> 覆盖率 58%，<code>pg_coverage_note</code> 整个函数未覆盖</p>
+<p class="li">•&nbsp;<code>__main__.py</code> ×2 覆盖率 <strong>0%</strong></p>
+<p>正面样板也在本项目：<code>arch.py:259</code> 扫到 0 个文件就报「规则空转」。</p>
+<p><strong>可执行判据</strong>：<code>scanned == 0 || collected == 0 || executed == 0</code> → 一律 <code>exit 1</code>。</p>
+<p>这条能在任何语言里落地，且不需要额外工具。</p>
+<h3>5.2 五层结构与各层最小必选集</h3>
+<div class="tblwrap"><table><thead><tr><th>层</th><th>职责</th><th>最小必选集（缺了它这层就等于不存在）</th><th>本项目状态</th></tr></thead><tbody><tr><td><strong>L1 静态规范</strong></td><td>语法/类型/风格/安全</td><td>lint + 类型检查 + 架构边界，且<strong>必须覆盖全部源码目录</strong></td><td>🟡 半成品：<code>scripts/</code> 不在类型检查内；缺安全类规则</td></tr><tr><td><strong>L2 行为测试</strong></td><td>正确性</td><td>单元 + 集成 + 至少一条端到端</td><td>🟢 完整，质量高于平均</td></tr><tr><td><strong>L3 凭证与门禁</strong></td><td><strong>「验过了」这件事本身可信</strong></td><td>凭证记条数 + 子集不可覆盖 + 凭证自身有测试</td><td>🔴 <strong>最弱的一层</strong>：只记哈希；零测试覆盖凭证逻辑</td></tr><tr><td><strong>L4 环境矩阵</strong></td><td>跨平台/跨依赖/真外部</td><td>至少两个 OS 或显式声明单平台；真依赖有可用路径</td><td>🟡 有 CI（Ubuntu）+ 平板真库，但 CI 的测试步骤在 skip</td></tr><tr><td><strong>L5 流程强制</strong></td><td>红灯能不能被忽略</td><td>分支保护 或 required checks</td><td>🔴 <strong>完全为空</strong></td></tr></tbody></table></div>
+<p><strong>最容易被整体忽略的是 L3。</strong> 线索很明确：L3 在本项目是<strong>自制的</strong>（<code>conftest.py</code> 的 <code>pytest_sessionfinish</code> + <code>git_rules.check_last_green</code>）、<strong>只做了一半</strong>、<strong>且没有任何测试覆盖它自己</strong>（实测 <code>grep -rn &quot;pg_coverage_note&quot; tests/</code> 零命中）。</p>
+<p>L1/L2 有成熟工具兜底，L5 是 GitHub 点两下，<strong>只有 L3 必须自己写、又最容易写错</strong>。</p>
+<h3>5.3 成熟度自评表（可拿去给任何项目打分）</h3>
+<p>每层三档，请对照自己的项目：</p>
+<div class="tblwrap"><table><thead><tr><th>层</th><th>缺失（0 分）</th><th>半成品（1 分）</th><th>完整（2 分）</th></tr></thead><tbody><tr><td>L1</td><td>无 lint 或只跑 <code>--fix</code> 不看结果</td><td>有 lint/类型但覆盖不全</td><td>全源码目录覆盖 + 安全类规则</td></tr><tr><td>L2</td><td>无测试或只有 smoke</td><td>有单测无集成</td><td>单测+集成+端到端，异常路径有覆盖</td></tr><tr><td>L3</td><td>无凭证机制</td><td>有凭证但记不清「跑了什么」</td><td>记条数 + 子集不可覆盖 + 凭证自身有测试</td></tr><tr><td>L4</td><td>只有本地</td><td>有 CI 但不跑测试或单平台未声明</td><td>多环境 + 真依赖有验证路径</td></tr><tr><td>L5</td><td>无保护，红灯可忽略</td><td>有 CI 但无 required checks</td><td>分支保护 + required checks</td></tr></tbody></table></div>
+<p><strong>满分 10 分。本项目实测：L1=1, L2=1, L3=0, L4=0, L5=0 → 2/10。</strong></p>
+<p>评分说明（与初版的差异要交代）：</p>
+<p class="li">•&nbsp;<strong>L2 从 2 降到 1</strong>：测试质量确实高，但 28 条真库用例不在 <code>-m pg</code> 视野内 → 标记体系不完整。</p>
+<p class="li">•&nbsp;<strong>L4 从 1 降到 0</strong>：CI 有 ubuntu 环境，但「全部测试」这一步<strong>从未执行过</strong>（被 mypy 拦在第 6 步）。按「缺了它这层就等于不存在」的定义，<strong>配了但永远不跑 = 等于没有</strong>。</p>
+<p>这个降分不是苛刻，是这条评分表的用法：它量的不是「配了什么」，是「哪些真的在起作用」。</p>
+<p>这个分数不是评价代码质量，是评价「你有多确定代码是好的」。</p>
+<h3>5.4 如果只能做 3 件事</h3>
+<p>按「修完之后其他问题会自己暴露出来」的杠杆排序：</p>
+<p class="li">1. <strong>让 CI 的测试步骤真的执行</strong>（L4/L5 交界）。这是唯一能让其他所有问题显形的一步。本项目：修 mypy 平台差异 + 加 <code>fetch-depth: 0</code>。</p>
+<p class="li">2. <strong>让凭证记「跑了多少条」</strong>（L3）。这是让「通过」重新有意义的唯一办法。本项目：加 <code>collected</code>/<code>passed</code>/<code>skipped</code> 字段。</p>
+<p class="li">3. <strong>给凭证逻辑本身写测试</strong>（L3）。因为它是自制代码，且是唯一没有工具兜底的一层。本项目：<code>pg_coverage_note</code> 与 <code>read_last_green</code> 零测试覆盖。</p>
+<p><strong>为什么不是先加覆盖率红线、先加变异测试</strong>：那些是「测量工具」。测量工具坏了（凭证可伪造）时，测出来的数没有意义。</p>
+<h3>5.5 迁移到其他项目的三种典型失败</h3>
+<div class="tblwrap"><table><thead><tr><th>失败模式</th><th>症状</th><th>根因</th><th>预防</th></tr></thead><tbody><tr><td><strong>配置抄了但阈值没调</strong></td><td>永远绿</td><td>阈值按别人的项目定</td><td>首次落地时打印实际值，按「实测 -3」定阈值并注明测量日期</td></tr><tr><td><strong>CI 装了但没开保护</strong></td><td>红灯无人看，越积越多</td><td>以为「有 CI = 有约束」</td><td>开分支保护或 required checks；至少做失败通知</td></tr><tr><td><strong>凭证机制抄了但没抄它的测试</strong></td><td>坏了没人知道</td><td>凭证逻辑是自制的，没有工具兜底</td><td>凭证逻辑必须有元测试（测「测凭证的代码」）</td></tr></tbody></table></div>
+<hr>
+<h2>六、行动清单</h2>
+<div class="tblwrap"><table><thead><tr><th>#</th><th>行动</th><th>负责</th><th>紧急度</th><th>完成判据</th></tr></thead><tbody><tr><td>1</td><td><code>main-full.yml:14</code> 加 <code>with: fetch-depth: 0</code></td><td>用户</td><td><strong>P0</strong></td><td>浅克隆里跑 <code>test_qa_m208_snapshot_adversarial.py</code> 从 3 failed 变 passed</td></tr><tr><td>2</td><td><code>kb/extract/headless.py:448</code> 改 <code># type: ignore[attr-defined, unused-ignore]</code></td><td>用户</td><td><strong>P0</strong></td><td>Ubuntu 上 <code>mypy kb tools</code> 通过</td></tr><tr><td>3</td><td>只给 <code>test_store_pg.py</code> 与 <code>test_items_pg.py</code> 补 <code>pytestmark = pytest.mark.pg</code>（<strong>不要按文件名批量加</strong>，<code>test_tags_store_pg.py</code> 的 12 条是纯静态用例，加了会误报）</td><td>用户</td><td><strong>P0</strong></td><td><code>-m pg --collect-only</code> 从 270 变约 298</td></tr><tr><td>4</td><td>修 <code>test_store_pg.py</code> 4 处陈旧断言（改派生而非改数字）</td><td>用户</td><td><strong>P0</strong></td><td>真库跑 <code>pytest tests/test_store_pg.py</code> 从 18 skipped 变 18 passed</td></tr><tr><td>5</td><td>收紧 <code>conftest.py</code> 全量判据（加 <code>-m</code>/<code>-k</code>/<code>--deselect</code> 检查）</td><td>用户</td><td><strong>P0</strong></td><td><code>pytest -m pg</code> 后凭证 <code>at</code> 不变</td></tr><tr><td>6</td><td>凭证加 <code>collected</code>/<code>passed</code>/<code>skipped</code> 字段</td><td>用户</td><td><strong>P0</strong></td><td>跑 1 条与跑 2657 条写出的凭证可区分</td></tr><tr><td>7</td><td>修 <code>pgPassed</code> 与 <code>pg_coverage_note</code> 反向文案</td><td>用户</td><td><strong>P0</strong></td><td>真库全绿时不再输出「本次没有 pg 用例」</td></tr><tr><td>8</td><td><code>scripts/related_tests.py</code> 补非 py 映射 + 空集/退出码 5 改非 0</td><td>用户</td><td><strong>P0</strong></td><td>改 <code>.sql</code> 后输出「要跑的测试文件：2 个」</td></tr><tr><td>9</td><td>mypy 范围加 <code>scripts</code>；<code>python_version</code> 与 CI 对齐</td><td>用户</td><td>P1</td><td>跑一次看新增错误数</td></tr><tr><td>10</td><td>ruff 加 <code>S</code>（bandit）/<code>B</code>（bugbear）/<code>RUF100</code></td><td>用户</td><td>P1</td><td>先 <code>--statistics</code> 看告警量再决定是否阻断</td></tr><tr><td>11</td><td>开分支保护或至少失败通知</td><td><strong>需用户拍板</strong></td><td>P1</td><td><code>gh api .../protection</code> 不再 404</td></tr><tr><td>12</td><td>补 <code>pg_coverage_note</code> / <code>read_last_green</code> 的测试</td><td>用户</td><td>P1</td><td>五种凭证状态各一条断言</td></tr></tbody></table></div>
+<hr>
+<h2>⚠️ 待完善 / 已知局限</h2>
+<p class="li">•&nbsp;<strong>本机无 Postgres</strong>：297 条真库用例本轮全部 skip。凡涉及真实 SQL 语义的结论未经实跑验证。唯一坐实命令：平板 <code>pytest tests/test_store_pg.py -q</code>。</p>
+<p class="li">•&nbsp;<strong>真外网未测</strong>：3 个 <code>external</code> 文件、2 个 <code>slow</code> 文件未执行。</p>
+<p class="li">•&nbsp;<strong>无头浏览器渲染</strong>：本机无 Chromium，POSIX 进程组分支永不执行。</p>
+<p class="li">•&nbsp;<strong>规则空缺的告警量未实测</strong>：加 <code>S</code>/<code>B</code>/<code>RUF100</code> 后会产生多少告警，本轮未跑（避免改动环境）。建议先 <code>ruff check --select S,B,RUF100 --statistics</code> 看量。</p>
+<p class="li">•&nbsp;<strong>通用框架的成熟度评分</strong>：L1/L3/L4/L5 的分档是按本项目推断，未在其他项目验证过。</p>
+<hr>
+<h2>📚 数据来源 &amp; 成员产出索引</h2>
+<p class="li">•&nbsp;<strong>Tessa（测试专家）</strong>：28 条 pg 哑点、3 条陈旧断言、验证类型地图、<code>-m pg</code> 的完整基数推导链</p>
+<p class="li">•&nbsp;<strong>Cody（代码审查师）</strong>：「状态压缩」分类、六类错误做法排查、强规范规则审计（本轮补充）</p>
+<p class="li">•&nbsp;<strong>Rex（SRE）</strong>：九列指标表、凭证可伪造的实测、棘轮评估</p>
+<p class="li">•&nbsp;<strong>Archi（架构师）</strong>：四周期执行分层、通用审查框架（本轮补充）</p>
+<p class="li">•&nbsp;<strong>主 Agent 实测</strong>：CI 运行史（8 次失败）、浅克隆复现（3 failed）、三组伪造对照、五态凭证实测、<code>mypy --strict</code> 原型验证</p>
+<h3>本轮审查自身的错误（如实记录）</h3>
+<p>交叉核验中互相纠正了 8 处，其中 <strong>3 处是「虚构依据」</strong>（编造提交内容、编造不存在的 <code>scripts/push.sh</code>、把期望当成设计意图）。全部由队友核出并主动披露，主 Agent 逐条回原文验证后作废。</p>
+<p><strong>这类错误危险度最高</strong>——读者不查就会相信。报告里凡涉及具体提交号/文件存在的论断，建议抽查。</p>
+<hr>
+<blockquote>本报告由工程保障团队 AI 协作生成，关键决策请由人类工程负责人复核。</blockquote>
+<hr>
+<h2>七、自建规范工具本身的完备性（用户第 4 点原意）</h2>
+<blockquote>上一版我把第 4 点理解成了「外部 lint（ruff/mypy）装了没」，那是错的。</blockquote>
+<blockquote>你问的是<strong>项目自建的规范工具</strong>——<code>reuse.py</code>、<code>eng_checks</code>、<code>doc_checks</code> 这些——<strong>它们本身完备吗、有何空缺</strong>。</blockquote>
+<blockquote>本节是对这一问的正面回答。</blockquote>
+<h3>7.1 先说结论：设计水准高于平均，但有一处系统性空缺</h3>
+<p><strong>这五套自建工具的设计质量明显高于常见项目。</strong> 证据不是「有配置文件」，而是代码里到处是对「规则可能失效」的防御：</p>
+<div class="tblwrap"><table><thead><tr><th>防御设计</th><th>位置</th><th>为什么这是高级做法</th></tr></thead><tbody><tr><td>「一个文件都没扫到 = 规则空转」报违规</td><td><code>arch.py:259</code></td><td>拒绝把「没检查」显示成「通过」</td></tr><tr><td>规则文件写错不退回默认口径</td><td><code>arch.py:234-240</code></td><td>不静默降级</td></tr><tr><td>表头靠<strong>列名匹配</strong>而非列数</td><td><code>reuse.py:235</code></td><td>避免把任意七列表吃进来</td></tr><tr><td>列数不符的行<strong>单独记下并报出</strong></td><td><code>reuse.py:259</code></td><td>不静默丢弃（0 违规与「有问题被吞」无法区分）</td></tr><tr><td>严格度按目录<strong>逐级向上</strong>查找</td><td><code>reuse.py:159</code></td><td>修过「<code>docs/tech/2026/x.md</code> 父目录叫 2026 → 静默放行」的真实 bug</td></tr><tr><td>网络故障与文档错误<strong>分开</strong></td><td><code>reuse.py:627</code></td><td>限流不判文档错</td></tr><tr><td>星数只报「声称多于实际」</td><td><code>reuse.py:594</code></td><td>星数会自然增长，避免误报</td></tr><tr><td>结论「参考」必须写「取其 X」</td><td><code>reuse.py:392</code></td><td>否则「可以参考」自我满足</td></tr></tbody></table></div>
+<p><strong>这些注释里写的都是「为什么」，不是「做了什么」——符合 AGENTS.md §8 对注释的要求，而且真的做到了。</strong></p>
+<h3>7.2 空缺一（P0）：自建工具的覆盖率从未被测量</h3>
+<p><code>pyproject.toml:159</code> → <code>source = [&quot;kb&quot;]</code></p>
+<p><strong>这意味着 <code>tools/</code> 下的全部自建规范工具不在覆盖率口径内。</strong> 我实测了一次定向覆盖率：</p>
+<pre><code>$ python -m pytest tests/test_doc_rules.py tests/test_eng_checks.py \
+    tests/test_task_table.py tests/test_reuse_audit.py --cov=tools
+TOTAL   1009 stmts   258 miss   74%</code></pre>
+<div class="tblwrap"><table><thead><tr><th>文件</th><th>覆盖率</th><th>未覆盖的关键部分</th></tr></thead><tbody><tr><td><code>doc_checks/reuse.py</code></td><td><strong>93%</strong></td><td>好</td></tr><tr><td><code>doc_checks/__init__.py</code></td><td>82%</td><td>8 条规则里有 6 条缺直接测试</td></tr><tr><td><code>eng_checks/task_table.py</code></td><td><strong>92%</strong></td><td>好</td></tr><tr><td><code>eng_checks/arch.py</code></td><td>83%</td><td><code>242-269</code>（<strong>规则空转检查本身</strong>）未覆盖</td></tr><tr><td><code>eng_checks/git_rules.py</code></td><td><strong>58%</strong></td><td><code>334-349</code>（<strong><code>pg_coverage_note</code> 整个函数</strong>）未覆盖</td></tr><tr><td><code>eng_checks/__main__.py</code></td><td><strong>0%</strong></td><td>7 个子命令的参数解析与分支全未覆盖</td></tr><tr><td><code>doc_checks/__main__.py</code></td><td><strong>0%</strong></td><td>同上</td></tr></tbody></table></div>
+<p><strong>最刺眼的一处</strong>：<code>git_rules.py:334-349</code> 是 <code>pg_coverage_note</code> —— 也就是<strong>本次审查认定的「会说反话的那个函数」</strong>。</p>
+<p>它在 58% 的覆盖率里，未覆盖的行恰好是它的全部分支逻辑。</p>
+<pre><code>未覆盖：333-349
+    data = read_last_green(marker) or {}
+    ...
+    if skipped_n and not passed_n:      ← 未覆盖
+    if passed_n:                        ← 未覆盖（且是死代码）
+    return &quot;本次没有 pg 用例&quot;            ← 未覆盖（会说反话的那句）</code></pre>
+<p><strong>所以「它说反话」这件事，本来可以被一条测试发现，但那条测试不存在。</strong></p>
+<h3>7.3 空缺二（P0）：<code>doc_checks</code> 的 8 条规则里只测了 1 条</h3>
+<p><code>tests/test_doc_rules.py</code> 共 8 个测试，其中 <strong>6 个都在测禁用词</strong>：</p>
+<div class="tblwrap"><table><thead><tr><th>规则</th><th>有直接测试？</th></tr></thead><tbody><tr><td><code>check_banned_words</code></td><td>✅ 6 条</td></tr><tr><td><code>check_filename</code></td><td>❌ 无</td></tr><tr><td><code>check_code_fences</code></td><td>❌ 无</td></tr><tr><td><code>check_table_rows</code></td><td>❌ 无</td></tr><tr><td><code>check_empty_sections</code></td><td>❌ 无</td></tr><tr><td><code>check_placeholders</code></td><td>❌ 无</td></tr><tr><td><code>check_p0_coverage</code></td><td>❌ 无</td></tr><tr><td><code>check_referenced_paths</code></td><td>❌ 无</td></tr></tbody></table></div>
+<p><strong>这 8 条规则每天都在拦文档，但其中 7 条如果写错了，没有任何测试会告诉你。</strong></p>
+<p>典型后果：<code>check_table_rows</code>（「表格行未以 <code>|</code> 结尾」）若逻辑反了，会把所有合规文档判违规——而它零测试。</p>
+<h3>7.4 空缺三（P1）：规则与测试的「双向差集」只有一处做到了</h3>
+<p><code>reuse.py</code> 有一个非常好的机制：<strong>全部结论都是「自写」且理由里没有检索痕迹 → 报违规</strong>（<code>:324</code>）。</p>
+<p>这是「双向」思路：不只查「有没有表」，还查「表里的结论是不是敷衍」。</p>
+<p>但同一思路没有推广到工具自身：</p>
+<div class="tblwrap"><table><thead><tr><th>应检查</th><th>现状</th></tr></thead><tbody><tr><td>有规则的函数 → 必须有测试</td><td>❌ 无</td></tr><tr><td>有测试 → 必须对应真实规则（防测试测了个不存在的规则）</td><td>❌ 无</td></tr><tr><td>规则被删除 → 它的测试也应删除（防僵尸测试）</td><td>❌ 无</td></tr></tbody></table></div>
+<p><strong><code>reuse.py:324</code> 的双向差集思路是对的，但它只服务于「文档」，没服务于「工具自身」。</strong></p>
+<h3>7.5 空缺四（P1）：CLI 入口 0% 覆盖 = 接线错误无人发现</h3>
+<p><code>eng_checks/__main__.py</code> 与 <code>doc_checks/__main__.py</code> 都是 <strong>0% 覆盖</strong>。这两个文件做的事很关键：</p>
+<p class="li">•&nbsp;7 个子命令（<code>--arch</code> / <code>--commit-msg</code> / <code>--staged</code> / <code>--pre-push</code> / <code>--all</code> / <code>--task-table</code> / <code>--next-task</code>）</p>
+<p class="li">•&nbsp;每个分支调用哪个检查函数</p>
+<p class="li">•&nbsp;退出码怎么定</p>
+<p><strong>接线错误的典型形态</strong>：<code>--all</code> 少调了一个检查项。这不会有任何报错——它只是漏查了。</p>
+<p>而 <code>__main__.py</code> 零测试，意味着「漏调」这个错误在测试侧完全不可见。</p>
+<p>（对照：<code>arch.py</code> 的 <code>scanned == 0</code> 检查恰恰是为了防「规则空转」，而 <code>__main__.py</code> 本身就在空转的边缘。）</p>
+<h3>7.6 空缺五（P2）：<code>reuse.py</code> 白名单是硬编码的封闭集合</h3>
+<p><code>reuse.py:69-91</code> 的 <code>PERMISSIVE</code> / <code>COPYLEFT</code> / <code>SOURCE_AVAILABLE</code> 是写死的许可集合。</p>
+<p><strong>问题不在硬编码本身</strong>（自用项目合理），在<strong>新增许可时必须改代码</strong>：遇到一个不在集合里的许可（比如 <code>CC-BY-4.0</code>、<code>WTFPL</code>），检查会报「不在已知白名单内」，而人只能去改 <code>reuse.py</code>。</p>
+<p><code>reuse.py:81-87</code> 的注释已经记了「PostgreSQL 许可被误判」这个真实案例，说明这类误报会逼人「把许可栏改写成假的 MIT」——<strong>那比漏报更糟</strong>。</p>
+<p><strong>建议</strong>：白名单外置成 <code>tools/doc_checks/licenses.toml</code>，加许可不需要改代码；并保留一条「未知许可 → 警告而非失败」的降级路径。</p>
+<h3>7.7 「强规范」的完备性自评（可直接拿去给其他项目）</h3>
+<p>把本项目当样板，按「规则 → 是否被测 → 是否阻断」三维度自评：</p>
+<div class="tblwrap"><table><thead><tr><th>层</th><th>规则载体</th><th>有测试？</th><th>失败阻断？</th><th>完备度</th></tr></thead><tbody><tr><td>外部 lint</td><td><code>ruff</code> select 7 族</td><td>工具自带</td><td>✅ 钩子+CI</td><td>🟢 完整（但缺 <code>S</code>/<code>B</code>）</td></tr><tr><td>类型</td><td><code>mypy kb tools</code></td><td>工具自带</td><td>✅</td><td>🟡 缺 <code>scripts/</code></td></tr><tr><td>架构边界</td><td><code>layer_rules.toml</code> + <code>arch.py</code></td><td>✅ <code>test_*_arch.py</code></td><td>✅</td><td>🟢 完整</td></tr><tr><td>文档规矩</td><td><code>doc_checks</code> 9 条</td><td>⚠️ <strong>1/9</strong></td><td>✅</td><td>🟡 规则完整、测试稀薄</td></tr><tr><td>复用调研</td><td><code>reuse.py</code> 15 类</td><td>✅ 60 条</td><td>✅</td><td>🟢 <strong>最完整的一套</strong></td></tr><tr><td>任务表一致性</td><td><code>task_table.py</code> 4 判据</td><td>✅ 20 条</td><td>✅</td><td>🟢 完整</td></tr><tr><td>提交纪律</td><td><code>git_rules.py</code> 6 项</td><td>⚠️ 58%</td><td>✅</td><td>🟡 关键函数未测</td></tr><tr><td><strong>凭证机制</strong></td><td><code>conftest.py</code> + <code>check_last_green</code></td><td>❌ <strong>零覆盖</strong></td><td>⚠️ 可伪造</td><td>🔴 <strong>最弱</strong></td></tr><tr><td>CLI 接线</td><td><code>__main__.py</code> ×2</td><td>❌ <strong>0%</strong></td><td>—</td><td>🔴 空转风险</td></tr></tbody></table></div>
+<p><strong>这张表就是「通用审查框架」的实测底稿</strong>：规则齐全不等于规范有效，<strong>「规则有没有被测」这一维，本项目整体只有一半做到</strong>。</p>
+<h3>7.8 结论与建议</h3>
+<p><strong>没有空缺的判断是不成立的。</strong> 具体三条：</p>
+<p class="li">1. <strong>P0｜把 <code>tools/</code> 纳入覆盖率口径</strong>。一行配置：<code>source = [&quot;kb&quot;, &quot;tools&quot;]</code>。</p>
+<p>   单独设阈值（<code>tools</code> 已实测 74%，可按 70 起），不要与 <code>kb</code> 混算。</p>
+<p class="li">2. <strong>P0｜给 <code>pg_coverage_note</code> 与 <code>read_last_green</code> 补测试</strong>。五种凭证状态各一条断言。</p>
+<p>   这是本次审查里最会「说错话」的两个函数，此前零测试。</p>
+<p class="li">3. <strong>P1｜给 <code>doc_checks</code> 的 7 条无测试规则各补一条</strong>。每条约 5 行，共约 35 行。</p>
+<p>   优先补 <code>check_table_rows</code> 与 <code>check_filename</code>（这两条最容易写反）。</p>
+<p><strong>不建议做的</strong>：给 CLI 入口追求高覆盖率。它主要是接线，收益低于给规则函数补测试；只需补一条「<code>--all</code> 调用了全部 6 项」的断言即可。</p>
+</div>
+</body>
+</html>
