@@ -12,6 +12,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 完整历史：`scripts/related_tests.py` 在 main 上要算 `base...HEAD`，
+          # 排障时人也会用 `git show`。与 pr-fast.yml 同一口径。
+          # **注意它不是基线用例的前提**：M2-08 的逐字比对读的是仓库内的冻结
+          # 快照（tests/baseline/pages_a367d07.py.txt），没有 .git 也能跑。
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

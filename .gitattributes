@@ -11,3 +11,8 @@
 *.pdf binary
 *.zip binary
 *.woff2 binary
+
+# 冻结基线快照：逐字节资产，不做任何换行规范化。
+# `* text=auto eol=lf` 已经会让检出写 LF，但 sha256 常量要钉的是**字节**，
+# 多一层显式声明，换到 autocrlf=true 的机器上也不会因换行转换而报「快照被改」。
+tests/baseline/*.py.txt -text

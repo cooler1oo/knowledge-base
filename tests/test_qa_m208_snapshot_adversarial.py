@@ -4,8 +4,10 @@
 的六件事，并补上他没覆盖的对抗面。所以：
 
 * 不 import `tests/test_*.py` 里的辅助函数（那些是**他的**夹具，可能照着实现抄）；
-* 「无快照行与改动前逐字相同」这条用 `git show <_BASELINE_COMMIT>:kb/api/pages.py`
-  取**真正的旧实现**在进程里执行，与新实现逐字节比对——不用他抄的字面量。
+* 「无快照行与改动前逐字相同」这条取**真正的旧实现**在进程里执行，与新实现
+  逐字节比对——不用他抄的字面量。旧实现来自**仓库里的冻结快照**
+  （`tests/baseline/pages_a367d07.py.txt`，由 `git show a367d07:kb/api/pages.py`
+  生成一次、带 sha256 常量冻结），不依赖 `.git` 是否存在。
   **基线是钉死的提交号，不是 `HEAD`**：`HEAD` 会随本功能合并而移动，那样比对就
   退化成「自己比自己」（见 `_BASELINE_COMMIT` 的注释）；
 * 对抗用例（解压炸弹 / 路径穿越 / 非 bytes 输入 / 闸门边界）全部构造**真实**
@@ -24,7 +26,6 @@ import gzip
 import inspect
 import json
 import re
-import subprocess
 import sys
 import types
 from collections.abc import Iterator
@@ -259,34 +260,40 @@ def _put_gzip(media_root: Path, payload: bytes, key: str = KEY) -> None:
 #: 会让比对退化成「自己比自己」——2026-11-30 首次提交（`c100928` / `9cca3d0` /
 #: `36c6809`）之后，本文件三条用例当场变红，根因就是基线是移动的。
 #:
-#: 这个哈希只在「仓库历史被重写 / 这个提交被 gc 掉」时才会失效；那时该重挑一个
-#: 更早的基线提交，而**不是**改回 HEAD。
+#: 这个哈希只在「仓库历史被重写 / 这个提交被 gc 掉」时才会失效。**但它已经不是
+#: 取源码的手段**：源码来自 `tests/baseline/pages_a367d07.py.txt`（冻结快照，
+#: 不依赖 `.git`——浅克隆、`git archive` 导出、历史重写三种场景都照常可读）。
+#: 这里保留常量只用于失败信息与 `module.__file__` 的标注。
 _BASELINE_COMMIT = "a367d07"
+
+#: 冻结快照。守卫（sha256 常量 / 禁止出现 M2-08 标识 / 行数下界）在
+#: `tests/test_baseline_source.py`。
+_BASELINE_SNAPSHOT = REPO_ROOT / "tests" / "baseline" / "pages_a367d07.py.txt"
 
 _PAGES_BASELINE_MODULE = "kb.api._pages_at_baseline_qa"
 
 
 def _pages_source_at_baseline() -> str:
-    """取基线提交里的 `kb/api/pages.py` 源码。取不到就 **fail**，不 skip。
+    """取基线快照里的 `kb/api/pages.py` 源码。取不到就 **fail**，不 skip。
 
     skip 等于静默失效：这条守卫的全部价值都在「真的拿到了旧实现」。拿不到时
     安静的绿灯比红灯更危险。
+
+    ## 为什么读文件而不是 `git show a367d07:kb/api/pages.py`
+
+    `git show` 在三种场景里拿不到对象，而三种都会发生：浅克隆（CI 默认
+    `fetch-depth: 1`）、`git archive` 导出（没有 `.git`）、历史重写。读随仓库
+    走的快照在三种场景里都成立，所以它是**唯一真相源**；CI 里的
+    `fetch-depth: 0` 只是给「依赖历史的步骤」兜底，不是这条的前提。
     """
-    result = subprocess.run(
-        ["git", "show", f"{_BASELINE_COMMIT}:kb/api/pages.py"],
-        capture_output=True,
-        text=True,
-        cwd=REPO_ROOT,
-        check=False,
-    )
-    if result.returncode != 0:
+    if not _BASELINE_SNAPSHOT.is_file():
         pytest.fail(
-            f"取不到基线 {_BASELINE_COMMIT} 的 kb/api/pages.py，"
-            "无法独立复验「逐字相同」："
-            f"\ngit rc={result.returncode}\n{result.stderr}"
-            "\n若原因是仓库历史被重写，请重挑一个更早的基线提交（不要改回 HEAD）。"
+            "取不到基线快照 "
+            f"{_BASELINE_SNAPSHOT.relative_to(REPO_ROOT)}，"
+            "无法独立复验「逐字相同」。"
+            "快照必须随仓库走（git archive / 浅克隆 / 历史重写三种场景都靠它）。"
         )
-    return result.stdout
+    return _BASELINE_SNAPSHOT.read_text(encoding="utf-8")
 
 
 def _load_pages_at_baseline() -> types.ModuleType:
